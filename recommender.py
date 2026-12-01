@@ -1,0 +1,85 @@
+# recommender.py
+from google import genai
+from google.genai import types
+from pydantic import BaseModel, Field
+from models import MediaType, TasteSettings, TitleRecord
+
+
+class RecommendationItem(BaseModel):
+    title: str = Field(description="Exact title of the movie or TV series")
+    media_type: MediaType
+    release_year: int = Field(description="Four-digit release or premiere year")
+    is_wildcard: bool = Field(
+        description="True if this is a controlled surprise/exploration pick outside standard taste assumptions"
+    )
+    match_reason: str = Field(
+        description="Concise explanation tied to taste profile, written reviews, or why this wildcard experiments well"
+    )
+
+
+class TasteRecommendationResponse(BaseModel):
+    taste_summary: str = Field(
+        description="2-3 sentence synthesis of tastes, review themes, and dislikes"
+    )
+    recommendations: list[RecommendationItem]
+
+
+def generate_recommendations(
+    history: list[TitleRecord],
+    settings: TasteSettings,
+    mood_prompt: str = "",
+    count: int = 6,
+    model_name: str = "gemini-2.5-flash",
+) -> TasteRecommendationResponse:
+    client = genai.Client()
+
+    wildcard_count = round(count * (settings.surprise_pct / 100.0))
+    core_count = max(0, count - wildcard_count)
+
+    known_lines: list[str] = []
+    excluded_titles: list[str] = []
+
+    for item in history:
+        excluded_titles.append(f"{item.title} ({item.media_type})")
+        review_snippet = (
+            f' | review: "{item.review_text[:220]}"' if item.review_text else ""
+        )
+        note_snippet = f' | note: "{item.notes}"' if item.notes else ""
+        known_lines.append(
+            f"- {item.title} [{item.media_type}, {item.release_year or 'n/a'}]: "
+            f"status={item.status}, rating={item.rating}{note_snippet}{review_snippet}"
+        )
+
+    prompt = f"""
+Analyze the user's viewing history, ratings, notes, and written reviews, then recommend {count} distinct movies or TV series.
+Split the batch into:
+- {core_count} core matches (is_wildcard=false): closely aligned with established taste and high ratings.
+- {wildcard_count} wildcard/surprise picks (is_wildcard=true): experiment with unfamiliar eras, styles, or adjacent genres while respecting all hard exclusions.
+
+Hard exclusions (NEVER violate):
+{settings.excluded_notes or "None"}
+
+Do NOT recommend anything already seen or listed below:
+{", ".join(excluded_titles) if excluded_titles else "None"}
+
+User history & reviews:
+{chr(10).join(known_lines) if known_lines else "- No prior entries yet."}
+
+Session mood / filter:
+{mood_prompt or "Balanced across best matches and configured wildcard ratio."}
+""".strip()
+
+    response = client.models.generate_content(
+        model=model_name,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=TasteRecommendationResponse,
+            temperature=0.65,
+        ),
+    )
+
+    if not response.text:
+        raise ValueError("Gemini returned an empty response body.")
+
+    return TasteRecommendationResponse.model_validate_json(response.text)

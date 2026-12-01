@@ -1,0 +1,133 @@
+import csv
+import io
+import json
+import re
+from db import upsert_title
+from models import MediaType, TitleRecord, TitleStatus
+
+
+def _parse_optional_float(raw: object) -> float | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _parse_optional_int(raw: object) -> int | None:
+    if raw is None:
+        return None
+    match = re.search(r"\d{4}", str(raw).strip())
+    if not match:
+        return None
+    return int(match.group(0))
+
+
+def _infer_status_from_rating(rating: float | None) -> TitleStatus:
+    if rating is None:
+        return "watched"
+    if rating >= 7.5:
+        return "liked"
+    if rating <= 4.0:
+        return "disliked"
+    return "watched"
+
+
+def import_imdb_ratings_csv(file_bytes: bytes) -> int:
+    text = file_bytes.decode("utf-8-sig", errors="replace")
+    reader = csv.DictReader(io.StringIO(text))
+    count = 0
+
+    for row in reader:
+        title = str(row.get("Title") or "").strip()
+        if not title:
+            continue
+
+        title_type = str(row.get("Title Type") or "").lower()
+        media_type: MediaType = (
+            "tv" if ("tv" in title_type or "series" in title_type) else "movie"
+        )
+        year = _parse_optional_int(row.get("Year"))
+        rating = _parse_optional_float(row.get("Your Rating"))
+        imdb_id = str(row.get("Const") or "").strip() or None
+
+        upsert_title(
+            TitleRecord(
+                title=title,
+                media_type=media_type,
+                release_year=year,
+                rating=rating,
+                status=_infer_status_from_rating(rating),
+                imdb_id=imdb_id,
+            )
+        )
+        count += 1
+    return count
+
+
+def import_netflix_viewing_csv(file_bytes: bytes) -> int:
+    text = file_bytes.decode("utf-8-sig", errors="replace")
+    reader = csv.DictReader(io.StringIO(text))
+    seen_series: set[str] = set()
+    count = 0
+
+    for row in reader:
+        raw_title = str(row.get("Title") or "").strip()
+        if not raw_title:
+            continue
+
+        parts = [p.strip() for p in raw_title.split(":")]
+        if len(parts) >= 3 and re.search(r"season|part|series|volume", parts[1], re.I):
+            clean_title = parts[0]
+            key = clean_title.lower()
+            if key in seen_series:
+                continue
+            seen_series.add(key)
+            upsert_title(
+                TitleRecord(title=clean_title, media_type="tv", status="watched")
+            )
+        else:
+            upsert_title(
+                TitleRecord(title=raw_title, media_type="movie", status="watched")
+            )
+        count += 1
+    return count
+
+
+def import_reviews_json(file_bytes: bytes) -> int:
+    parsed = json.loads(file_bytes.decode("utf-8", errors="replace"))
+    if not isinstance(parsed, list):
+        raise ValueError("Expected a JSON list of review objects.")
+
+    count = 0
+    for raw_item in parsed:
+        if not isinstance(raw_item, dict):
+            continue
+        title = str(raw_item.get("title") or "").strip()
+        if not title:
+            continue
+
+        raw_media = str(raw_item.get("media_type") or "").strip().lower()
+        media_type: MediaType = "tv" if raw_media == "tv" else "movie"
+        year = _parse_optional_int(raw_item.get("year"))
+        rating = _parse_optional_float(raw_item.get("rating"))
+        review_text = str(raw_item.get("review_text") or "").strip()
+        notes = str(raw_item.get("notes") or "").strip()
+
+        upsert_title(
+            TitleRecord(
+                title=title,
+                media_type=media_type,
+                release_year=year,
+                rating=rating,
+                notes=notes,
+                review_text=review_text,
+                status=_infer_status_from_rating(rating),
+            )
+        )
+        count += 1
+    return count
