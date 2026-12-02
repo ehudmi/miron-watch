@@ -1,5 +1,8 @@
+from datetime import datetime
+from pathlib import Path
 from dotenv import load_dotenv
 import streamlit as st
+from config import BASE_DIR
 from db import init_db, list_titles, load_settings, save_settings, upsert_title
 from importers import (
     import_imdb_ratings_csv,
@@ -96,7 +99,9 @@ with st.sidebar:
             "tv" if st.selectbox("Type", ["movie", "tv"]) == "tv" else "movie"
         )
         q_year: int = int(
-            st.number_input("Year", min_value=1920, max_value=2026, value=2022)
+            st.number_input(
+                "Year", min_value=1920, max_value=datetime.now().year, value=2022
+            )
         )
         q_rating: float = float(st.slider("Rating (1-10)", 1.0, 10.0, 8.0, 0.5))
         raw_status = st.selectbox("Status", ["liked", "watched", "disliked"])
@@ -170,7 +175,7 @@ with tab_rec:
         c1, c2 = st.columns([1, 4])
         with c1:
             if item.poster_url:
-                st.image(item.poster_url, use_container_width=True)
+                st.image(item.poster_url, width="stretch")
         with c2:
             tag = "WILDCARD" if item.is_wildcard else "CORE MATCH"
             year_label = str(item.year) if item.year is not None else "N/A"
@@ -278,8 +283,41 @@ with tab_import:
             nf_rate_file.getvalue(), profile_name=nf_profile
         )
         st.success(f"Imported/updated {imported_nf_rate} Netflix rating entries.")
+    st.divider()
+    st.divider()
+    st.subheader("4. Batch Import From Local `data/imports` Folder")
+    imports_dir: Path = BASE_DIR / "data" / "imports"
+    imports_dir.mkdir(parents=True, exist_ok=True)
+    st.caption(f"Folder: `{imports_dir}`")
 
+    if st.button("Scan & Import Files From data/imports"):
+        total_imported: int = 0
+        for file_path in sorted(imports_dir.iterdir()):
+            if not file_path.is_file():
+                continue
+            raw_bytes = file_path.read_bytes()
+            lower_name = file_path.name.lower()
+
+            if lower_name.endswith(".json"):
+                total_imported += import_reviews_json(raw_bytes)
+            elif "rating" in lower_name and lower_name.endswith(".csv"):
+                if "netflix" in lower_name:
+                    total_imported += import_netflix_ratings_csv(
+                        raw_bytes, profile_name=nf_profile
+                    )
+                else:
+                    total_imported += import_imdb_ratings_csv(raw_bytes)
+            elif "netflix" in lower_name and lower_name.endswith(".csv"):
+                total_imported += import_netflix_viewing_csv(
+                    raw_bytes, profile_name=nf_profile
+                )
+            elif lower_name.endswith(".csv"):
+                total_imported += import_imdb_ratings_csv(raw_bytes)
+
+        st.success(
+            f"Processed `imports/` folder — imported/updated {total_imported} records."
+        )
 with tab_lib:
     records: list[TitleRecord] = list_titles()
     st.write(f"Total entries in SQLite: **{len(records)}**")
-    st.dataframe([rec.__dict__ for rec in records], use_container_width=True)
+    st.dataframe([rec.__dict__ for rec in records], width="stretch")

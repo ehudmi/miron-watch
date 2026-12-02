@@ -194,20 +194,21 @@ def upsert_title(record: TitleRecord) -> None:
             conn.execute(
                 """
                 UPDATE titles SET
-                    imdb_id = COALESCE(?, imdb_id),
-                    tmdb_id = COALESCE(?, tmdb_id),
+                    imdb_id = COALESCE(imdb_id, ?),
+                    tmdb_id = COALESCE(tmdb_id, ?),
                     title = CASE WHEN release_year IS NULL AND ? IS NOT NULL THEN ? ELSE title END,
-                    release_year = COALESCE(?, release_year),
-                    rating = COALESCE(?, rating),
-                    notes = CASE WHEN ? != '' THEN ? ELSE notes END,
-                    review_text = CASE WHEN ? != '' THEN ? ELSE review_text END,
+                    release_year = COALESCE(release_year, ?),
+                    rating = COALESCE(rating, ?),
+                    notes = CASE WHEN notes = '' AND ? != '' THEN ? ELSE notes END,
+                    review_text = CASE WHEN review_text = '' AND ? != '' THEN ? ELSE review_text END,
                     status = CASE
-                        WHEN ? IN ('liked', 'disliked') THEN ?
-                        WHEN status IN ('liked', 'disliked') AND ? = 'recommended' THEN status
-                        ELSE ?
+                        WHEN status IN ('liked', 'disliked') THEN status
+                        WHEN status = 'watched' AND ? IN ('liked', 'disliked') THEN ?
+                        WHEN status = 'recommended' AND ? IN ('liked', 'disliked', 'watched') THEN ?
+                        ELSE status
                     END,
-                    is_wildcard = ?,
-                    reason = CASE WHEN ? != '' THEN ? ELSE reason END,
+                    is_wildcard = CASE WHEN is_wildcard = 1 THEN 1 ELSE ? END,
+                    reason = CASE WHEN reason = '' AND ? != '' THEN ? ELSE reason END,
                     updated_at = CURRENT_TIMESTAMP
                 WHERE id = ?
                 """,
