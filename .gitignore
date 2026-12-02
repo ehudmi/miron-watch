@@ -25,7 +25,6 @@ env/
 *.sqlite3
 *.log
 /data/imports/
-/imports
 
 # Streamlit & OS artifacts
 .streamlit/secrets.toml
