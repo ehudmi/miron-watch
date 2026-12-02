@@ -27,6 +27,7 @@ class TitleRecord:
     reason: str = ""
     imdb_id: str | None = None
     tmdb_id: int | None = None
+    id: int | None = None
 
 
 @dataclass

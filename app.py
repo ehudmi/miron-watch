@@ -3,7 +3,16 @@ from pathlib import Path
 from dotenv import load_dotenv
 import streamlit as st
 from config import BASE_DIR
-from db import init_db, list_titles, load_settings, save_settings, upsert_title
+from db import (
+    clear_all_titles,
+    consolidate_tv_series,
+    delete_title_by_id,
+    init_db,
+    list_titles,
+    load_settings,
+    save_settings,
+    upsert_title,
+)
 from importers import (
     import_imdb_ratings_csv,
     import_netflix_ratings_csv,
@@ -18,9 +27,16 @@ from models import (
     TitleStatus,
 )
 from recommender import generate_recommendations
-from tmdb import search_and_enrich
+from tmdb import backfill_missing_ids, search_and_enrich
 
 load_dotenv()
+
+
+def _handle_empty_library() -> None:
+    removed = clear_all_titles()
+    st.session_state["confirm_wipe_db"] = False
+    st.session_state["wipe_status_msg"] = f"Cleared {removed} entries from SQLite."
+
 
 st.set_page_config(page_title="MironWatch — Personal Taste Engine", layout="wide")
 init_db()
@@ -283,7 +299,7 @@ with tab_import:
             nf_rate_file.getvalue(), profile_name=nf_profile
         )
         st.success(f"Imported/updated {imported_nf_rate} Netflix rating entries.")
-    st.divider()
+
     st.divider()
     st.subheader("4. Batch Import From Local `data/imports` Folder")
     imports_dir: Path = BASE_DIR / "data" / "imports"
@@ -315,9 +331,79 @@ with tab_import:
                 total_imported += import_imdb_ratings_csv(raw_bytes)
 
         st.success(
-            f"Processed `imports/` folder — imported/updated {total_imported} records."
+            f"Processed `data/imports` folder — imported/updated {total_imported} records."
         )
+
 with tab_lib:
     records: list[TitleRecord] = list_titles()
     st.write(f"Total entries in SQLite: **{len(records)}**")
-    st.dataframe([rec.__dict__ for rec in records], width="stretch")
+
+    c_tool1, c_tool2, c_tool3 = st.columns([1, 1, 1])
+    with c_tool1:
+        if st.button("Consolidate TV Seasons", width="stretch"):
+            merged = consolidate_tv_series()
+            st.success(f"Merged {merged} duplicate/season TV rows.")
+            st.rerun()
+
+    with c_tool2:
+        if st.button("Sync Missing TMDB/IMDb IDs", width="stretch"):
+            progress_bar = st.progress(0, text="Starting ID lookup...")
+            status_slot = st.empty()
+
+            def _update_ui(current: int, total: int, label: str) -> None:
+                pct = min(1.0, current / max(1, total))
+                progress_bar.progress(pct, text=label)
+                status_slot.caption(label)
+
+            report = backfill_missing_ids(
+                records, current_settings, on_progress=_update_ui
+            )
+            for updated_rec in report.updated_records:
+                upsert_title(updated_rec)
+
+            progress_bar.empty()
+            status_slot.empty()
+            st.success(
+                f"Done: scanned {report.scanned}, updated {len(report.updated_records)} "
+                f"(TMDB +{report.tmdb_found}, IMDb +{report.imdb_found}, "
+                f"already complete {report.skipped_complete})."
+            )
+            if report.errors:
+                with st.expander(f"Lookup notes / misses ({len(report.errors)})"):
+                    for err in report.errors[:25]:
+                        st.write(f"- {err}")
+
+    with c_tool3:
+        confirm_wipe = st.checkbox("Confirm wipe all entries", key="confirm_wipe_db")
+        st.button(
+            "Empty Library",
+            disabled=not confirm_wipe,
+            on_click=_handle_empty_library,
+            width="stretch",
+        )
+        wipe_msg = st.session_state.pop("wipe_status_msg", "")
+        if wipe_msg:
+            st.success(wipe_msg)
+
+    if records:
+        st.dataframe(
+            [rec.__dict__ for rec in records],
+            width="stretch",
+            hide_index=True,
+        )
+
+        st.divider()
+        st.subheader("Delete Single Entry")
+        options_map: dict[str, int] = {
+            f"[{r.id}] {r.title} ({r.media_type.upper()}, {r.release_year or 'n/a'})": r.id
+            for r in records
+            if r.id is not None
+        }
+        if options_map:
+            selected_label: str = st.selectbox(
+                "Select entry to remove", list(options_map.keys())
+            )
+            if st.button("Delete Selected Entry"):
+                delete_title_by_id(options_map[selected_label])
+                st.success(f"Deleted {selected_label}")
+                st.rerun()
