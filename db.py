@@ -148,8 +148,92 @@ def save_settings(settings: TasteSettings) -> None:
             )
 
 
+def _find_existing_id(conn: sqlite3.Connection, record: TitleRecord) -> int | None:
+    if record.imdb_id:
+        row = conn.execute(
+            "SELECT id FROM titles WHERE imdb_id = ? LIMIT 1",
+            (record.imdb_id,),
+        ).fetchone()
+        if row is not None:
+            return int(row["id"])
+
+    if record.release_year is not None:
+        row = conn.execute(
+            """
+            SELECT id FROM titles
+            WHERE media_type = ? AND LOWER(TRIM(title)) = LOWER(TRIM(?)) AND release_year = ?
+            LIMIT 1
+            """,
+            (record.media_type, record.title, record.release_year),
+        ).fetchone()
+        if row is not None:
+            return int(row["id"])
+
+    # Fallback when year is missing or an earlier row has NULL year
+    row = conn.execute(
+        """
+        SELECT id FROM titles
+        WHERE media_type = ? AND LOWER(TRIM(title)) = LOWER(TRIM(?))
+          AND (release_year = ? OR release_year IS NULL OR ? IS NULL)
+        ORDER BY CASE WHEN release_year IS NOT NULL THEN 0 ELSE 1 END, id ASC
+        LIMIT 1
+        """,
+        (record.media_type, record.title, record.release_year, record.release_year),
+    ).fetchone()
+    return int(row["id"]) if row is not None else None
+
+
 def upsert_title(record: TitleRecord) -> None:
+    clean_title = record.title.strip()
+    if not clean_title:
+        return
+
     with get_conn() as conn:
+        existing_id = _find_existing_id(conn, record)
+        if existing_id is not None:
+            conn.execute(
+                """
+                UPDATE titles SET
+                    imdb_id = COALESCE(?, imdb_id),
+                    tmdb_id = COALESCE(?, tmdb_id),
+                    title = CASE WHEN release_year IS NULL AND ? IS NOT NULL THEN ? ELSE title END,
+                    release_year = COALESCE(?, release_year),
+                    rating = COALESCE(?, rating),
+                    notes = CASE WHEN ? != '' THEN ? ELSE notes END,
+                    review_text = CASE WHEN ? != '' THEN ? ELSE review_text END,
+                    status = CASE
+                        WHEN ? IN ('liked', 'disliked') THEN ?
+                        WHEN status IN ('liked', 'disliked') AND ? = 'recommended' THEN status
+                        ELSE ?
+                    END,
+                    is_wildcard = ?,
+                    reason = CASE WHEN ? != '' THEN ? ELSE reason END,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (
+                    record.imdb_id,
+                    record.tmdb_id,
+                    record.release_year,
+                    clean_title,
+                    record.release_year,
+                    record.rating,
+                    record.notes,
+                    record.notes,
+                    record.review_text,
+                    record.review_text,
+                    record.status,
+                    record.status,
+                    record.status,
+                    record.status,
+                    1 if record.is_wildcard else 0,
+                    record.reason,
+                    record.reason,
+                    existing_id,
+                ),
+            )
+            return
+
         conn.execute(
             """
             INSERT INTO titles (
@@ -157,22 +241,12 @@ def upsert_title(record: TitleRecord) -> None:
                 notes, review_text, status, is_wildcard, reason
             )
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(media_type, title, release_year) DO UPDATE SET
-                imdb_id = COALESCE(excluded.imdb_id, titles.imdb_id),
-                tmdb_id = COALESCE(excluded.tmdb_id, titles.tmdb_id),
-                rating = COALESCE(excluded.rating, titles.rating),
-                notes = CASE WHEN excluded.notes != '' THEN excluded.notes ELSE titles.notes END,
-                review_text = CASE WHEN excluded.review_text != '' THEN excluded.review_text ELSE titles.review_text END,
-                status = excluded.status,
-                is_wildcard = excluded.is_wildcard,
-                reason = CASE WHEN excluded.reason != '' THEN excluded.reason ELSE titles.reason END,
-                updated_at = CURRENT_TIMESTAMP
             """,
             (
                 record.imdb_id,
                 record.tmdb_id,
                 record.media_type,
-                record.title,
+                clean_title,
                 record.release_year,
                 record.rating,
                 record.notes,

@@ -1,8 +1,13 @@
-# recommender.py
+import os
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 from pydantic import BaseModel, Field
 from models import MediaType, TasteSettings, TitleRecord
+
+PRIMARY_MODEL = (
+    os.environ.get("GEMINI_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
+)
+FALLBACK_MODEL = "gemini-3.5-flash-lite"
 
 
 class RecommendationItem(BaseModel):
@@ -24,14 +29,37 @@ class TasteRecommendationResponse(BaseModel):
     recommendations: list[RecommendationItem]
 
 
+def _call_gemini_structured(
+    client: genai.Client,
+    model_name: str,
+    prompt: str,
+) -> TasteRecommendationResponse:
+    response = client.models.generate_content(
+        model=model_name,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=TasteRecommendationResponse,
+            temperature=0.65,
+        ),
+    )
+
+    if not response.text:
+        raise ValueError(
+            f"Gemini model '{model_name}' returned an empty response body."
+        )
+
+    return TasteRecommendationResponse.model_validate_json(response.text)
+
+
 def generate_recommendations(
     history: list[TitleRecord],
     settings: TasteSettings,
     mood_prompt: str = "",
     count: int = 6,
-    model_name: str = "gemini-2.5-flash",
+    model_name: str = PRIMARY_MODEL,
 ) -> TasteRecommendationResponse:
-    client = genai.Client()
+    client = genai.Client()  # Reads GEMINI_API_KEY from environment
 
     wildcard_count = round(count * (settings.surprise_pct / 100.0))
     core_count = max(0, count - wildcard_count)
@@ -69,17 +97,9 @@ Session mood / filter:
 {mood_prompt or "Balanced across best matches and configured wildcard ratio."}
 """.strip()
 
-    response = client.models.generate_content(
-        model=model_name,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=TasteRecommendationResponse,
-            temperature=0.65,
-        ),
-    )
-
-    if not response.text:
-        raise ValueError("Gemini returned an empty response body.")
-
-    return TasteRecommendationResponse.model_validate_json(response.text)
+    try:
+        return _call_gemini_structured(client, model_name, prompt)
+    except errors.APIError:
+        if model_name != FALLBACK_MODEL:
+            return _call_gemini_structured(client, FALLBACK_MODEL, prompt)
+        raise

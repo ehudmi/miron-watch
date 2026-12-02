@@ -1,7 +1,9 @@
+from dotenv import load_dotenv
 import streamlit as st
 from db import init_db, list_titles, load_settings, save_settings, upsert_title
 from importers import (
     import_imdb_ratings_csv,
+    import_netflix_ratings_csv,
     import_netflix_viewing_csv,
     import_reviews_json,
 )
@@ -14,7 +16,6 @@ from models import (
 )
 from recommender import generate_recommendations
 from tmdb import search_and_enrich
-from dotenv import load_dotenv
 
 load_dotenv()
 
@@ -233,27 +234,50 @@ with tab_rec:
                 st.toast(f"Disliked {item.title}")
 
 with tab_import:
-    st.subheader("Import IMDb Ratings CSV")
+    st.subheader("1. Import IMDb Ratings CSV")
     imdb_file = st.file_uploader(
         "Upload IMDb ratings export (.csv)", type=["csv"], key="imdb_up"
     )
-    if imdb_file is not None and st.button("Import IMDb CSV"):
+    if imdb_file is not None and st.button("Import IMDb Ratings CSV"):
         imported_imdb: int = import_imdb_ratings_csv(imdb_file.getvalue())
-        st.success(f"Imported/updated {imported_imdb} IMDb entries.")
+        st.success(f"Imported/updated {imported_imdb} IMDb rating entries.")
 
-    st.subheader("Import Netflix Viewing History CSV")
-    nf_file = st.file_uploader(
-        "Upload Netflix viewing activity (.csv)", type=["csv"], key="nf_up"
+    st.divider()
+    st.subheader(
+        "2. Import JSON Watch History / Reviews (IMDb Reviews or Prime Video JSON)"
     )
-    if nf_file is not None and st.button("Import Netflix CSV"):
-        imported_nf: int = import_netflix_viewing_csv(nf_file.getvalue())
-        st.success(f"Imported/updated {imported_nf} Netflix entries.")
-
-    st.subheader("Import Written Reviews (.json)")
-    rev_file = st.file_uploader("Upload reviews JSON list", type=["json"], key="rev_up")
-    if rev_file is not None and st.button("Import Reviews JSON"):
+    rev_file = st.file_uploader("Upload JSON list (.json)", type=["json"], key="rev_up")
+    if rev_file is not None and st.button("Import JSON File"):
         imported_rev: int = import_reviews_json(rev_file.getvalue())
-        st.success(f"Imported/updated {imported_rev} reviews.")
+        st.success(f"Imported/updated {imported_rev} entries from JSON.")
+
+    st.divider()
+    st.subheader("3. Import Netflix Archive CSVs (Filtered by Profile)")
+    nf_profile: str = st.text_input(
+        "Your Netflix Profile Name (leave blank to import all profiles)",
+        placeholder="e.g., Miron",
+        key="nf_profile_input",
+    )
+
+    nf_view_file = st.file_uploader(
+        "Upload Netflix ViewingActivity.csv", type=["csv"], key="nf_view_up"
+    )
+    if nf_view_file is not None and st.button("Import Netflix Viewing CSV"):
+        imported_nf_view: int = import_netflix_viewing_csv(
+            nf_view_file.getvalue(), profile_name=nf_profile
+        )
+        st.success(
+            f"Imported/updated {imported_nf_view} unique Netflix viewing entries."
+        )
+
+    nf_rate_file = st.file_uploader(
+        "Upload Netflix Ratings.csv (optional)", type=["csv"], key="nf_rate_up"
+    )
+    if nf_rate_file is not None and st.button("Import Netflix Ratings CSV"):
+        imported_nf_rate: int = import_netflix_ratings_csv(
+            nf_rate_file.getvalue(), profile_name=nf_profile
+        )
+        st.success(f"Imported/updated {imported_nf_rate} Netflix rating entries.")
 
 with tab_lib:
     records: list[TitleRecord] = list_titles()

@@ -37,6 +37,15 @@ def _infer_status_from_rating(rating: float | None) -> TitleStatus:
     return "watched"
 
 
+def _split_netflix_series(raw_title: str) -> tuple[MediaType, str]:
+    parts = [p.strip() for p in raw_title.split(":")]
+    if len(parts) >= 3 and re.search(
+        r"season|part|series|volume|episode", parts[1], re.I
+    ):
+        return "tv", parts[0]
+    return "movie", raw_title.strip()
+
+
 def import_imdb_ratings_csv(file_bytes: bytes) -> int:
     text = file_bytes.decode("utf-8-sig", errors="replace")
     reader = csv.DictReader(io.StringIO(text))
@@ -69,31 +78,82 @@ def import_imdb_ratings_csv(file_bytes: bytes) -> int:
     return count
 
 
-def import_netflix_viewing_csv(file_bytes: bytes) -> int:
+def import_netflix_viewing_csv(file_bytes: bytes, profile_name: str = "") -> int:
     text = file_bytes.decode("utf-8-sig", errors="replace")
     reader = csv.DictReader(io.StringIO(text))
-    seen_series: set[str] = set()
+    target_profile = profile_name.strip().lower()
+    seen_entries: set[str] = set()
     count = 0
 
     for row in reader:
-        raw_title = str(row.get("Title") or "").strip()
+        if target_profile:
+            row_profile = str(row.get("Profile Name") or "").strip().lower()
+            if row_profile != target_profile:
+                continue
+
+        # Netflix exports use "Title" in quick CSVs and "Title" or "Show Name" in archive CSVs
+        raw_title = str(row.get("Title") or row.get("Show Name") or "").strip()
         if not raw_title:
             continue
 
-        parts = [p.strip() for p in raw_title.split(":")]
-        if len(parts) >= 3 and re.search(r"season|part|series|volume", parts[1], re.I):
-            clean_title = parts[0]
-            key = clean_title.lower()
-            if key in seen_series:
+        media_type, clean_title = _split_netflix_series(raw_title)
+        dedupe_key = f"{media_type}::{clean_title.lower()}"
+        if dedupe_key in seen_entries:
+            continue
+        seen_entries.add(dedupe_key)
+
+        upsert_title(
+            TitleRecord(
+                title=clean_title,
+                media_type=media_type,
+                status="watched",
+                notes="Imported from Netflix viewing history",
+            )
+        )
+        count += 1
+    return count
+
+
+def import_netflix_ratings_csv(file_bytes: bytes, profile_name: str = "") -> int:
+    text = file_bytes.decode("utf-8-sig", errors="replace")
+    reader = csv.DictReader(io.StringIO(text))
+    target_profile = profile_name.strip().lower()
+    count = 0
+
+    for row in reader:
+        if target_profile:
+            row_profile = str(row.get("Profile Name") or "").strip().lower()
+            if row_profile != target_profile:
                 continue
-            seen_series.add(key)
-            upsert_title(
-                TitleRecord(title=clean_title, media_type="tv", status="watched")
-            )
+
+        raw_title = str(row.get("Title") or row.get("Show Name") or "").strip()
+        if not raw_title:
+            continue
+
+        media_type, clean_title = _split_netflix_series(raw_title)
+        thumb_raw = (
+            str(row.get("Thumb Rating") or row.get("Rating") or "").strip().lower()
+        )
+
+        if thumb_raw in ("2", "thumbs_up", "like", "liked", "love"):
+            status: TitleStatus = "liked"
+            rating: float | None = 8.5
+        elif thumb_raw in ("1", "thumbs_down", "dislike", "disliked"):
+            status = "disliked"
+            rating = 3.0
         else:
-            upsert_title(
-                TitleRecord(title=raw_title, media_type="movie", status="watched")
+            status = "watched"
+            rating = _parse_optional_float(thumb_raw)
+
+        upsert_title(
+            TitleRecord(
+                title=clean_title,
+                media_type=media_type,
+                rating=rating,
+                status=status,
+                notes="Imported from Netflix ratings",
             )
+        )
         count += 1
     return count
 
