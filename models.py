@@ -20,6 +20,7 @@ class TitleRecord:
     media_type: MediaType
     release_year: int | None = None
     rating: float | None = None
+    tmdb_rating: float | None = None
     notes: str = ""
     review_text: str = ""
     status: TitleStatus = "watched"
@@ -28,6 +29,17 @@ class TitleRecord:
     imdb_id: str | None = None
     tmdb_id: int | None = None
     id: int | None = None
+
+
+@dataclass
+class TmdbCandidate:
+    tmdb_id: int
+    media_type: MediaType
+    title: str
+    year: int | None
+    rating: float | None
+    overview: str = ""
+    poster_url: str | None = None
 
 
 @dataclass

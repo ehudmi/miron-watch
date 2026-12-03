@@ -1,9 +1,12 @@
+from collections.abc import Callable
 import csv
 import io
 import json
 import re
-from db import upsert_title
+from db import upsert_titles_batch
 from models import MediaType, TitleRecord, TitleStatus
+
+RecordProgressFn = Callable[[int, int, str], None] | None
 
 
 def _parse_optional_float(raw: object) -> float | None:
@@ -37,19 +40,69 @@ def _infer_status_from_rating(rating: float | None) -> TitleStatus:
     return "watched"
 
 
+def _parse_duration_seconds(raw: object) -> int:
+    if raw is None:
+        return 0
+    parts = str(raw).strip().split(":")
+    try:
+        if len(parts) == 3:
+            return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+        if len(parts) == 2:
+            return int(parts[0]) * 60 + int(parts[1])
+        if len(parts) == 1 and parts[0].isdigit():
+            return int(parts[0])
+    except ValueError:
+        return 0
+    return 0
+
+
 def _split_netflix_series(raw_title: str) -> tuple[MediaType, str]:
     parts = [p.strip() for p in raw_title.split(":")]
     if len(parts) >= 3 and re.search(
-        r"season|part|series|volume|episode", parts[1], re.I
+        r"\b(?:season|part|series|volume|vol\.?|episode|limited series)\b",
+        parts[1],
+        re.I,
+    ):
+        return "tv", parts[0]
+    if len(parts) >= 2 and re.search(
+        r"^(?:(?:season|series|part)\s*(?:#?\d+|one|two|three|four|five|six)|limited series)\b",
+        parts[1],
+        re.I,
     ):
         return "tv", parts[0]
     return "movie", raw_title.strip()
 
 
-def import_imdb_ratings_csv(file_bytes: bytes) -> int:
+def _detect_csv_kind(filename: str, raw_bytes: bytes) -> str:
+    lower_name = filename.strip().lower()
+    text = raw_bytes.decode("utf-8-sig", errors="replace")
+    reader = csv.reader(io.StringIO(text))
+    headers = {h.strip() for h in next(reader, []) if h and h.strip()}
+
+    if {"Title Name", "Rating Type"} <= headers or {
+        "Title Name",
+        "Thumbs Value",
+    } <= headers:
+        return "netflix_ratings"
+    if "Supplemental Video Type" in headers or {"Start Time", "Duration"} <= headers:
+        return "netflix_viewing"
+    if {"Const", "Your Rating"} <= headers or "Title Type" in headers:
+        return "imdb_ratings"
+
+    if "rating" in lower_name:
+        return "netflix_ratings" if "netflix" in lower_name else "imdb_ratings"
+    if "netflix" in lower_name:
+        return "netflix_viewing"
+    return "imdb_ratings"
+
+
+def import_imdb_ratings_csv(
+    file_bytes: bytes,
+    on_record_progress: RecordProgressFn = None,
+) -> int:
     text = file_bytes.decode("utf-8-sig", errors="replace")
     reader = csv.DictReader(io.StringIO(text))
-    count = 0
+    records: list[TitleRecord] = []
 
     for row in reader:
         title = str(row.get("Title") or "").strip()
@@ -64,7 +117,7 @@ def import_imdb_ratings_csv(file_bytes: bytes) -> int:
         rating = _parse_optional_float(row.get("Your Rating"))
         imdb_id = str(row.get("Const") or "").strip() or None
 
-        upsert_title(
+        records.append(
             TitleRecord(
                 title=title,
                 media_type=media_type,
@@ -74,16 +127,21 @@ def import_imdb_ratings_csv(file_bytes: bytes) -> int:
                 imdb_id=imdb_id,
             )
         )
-        count += 1
-    return count
+
+    return upsert_titles_batch(records, on_progress=on_record_progress)
 
 
-def import_netflix_viewing_csv(file_bytes: bytes, profile_name: str = "") -> int:
+def import_netflix_viewing_csv(
+    file_bytes: bytes,
+    profile_name: str = "",
+    min_duration_seconds: int = 60,
+    on_record_progress: RecordProgressFn = None,
+) -> int:
     text = file_bytes.decode("utf-8-sig", errors="replace")
     reader = csv.DictReader(io.StringIO(text))
     target_profile = profile_name.strip().lower()
     seen_entries: set[str] = set()
-    count = 0
+    records: list[TitleRecord] = []
 
     for row in reader:
         if target_profile:
@@ -91,7 +149,16 @@ def import_netflix_viewing_csv(file_bytes: bytes, profile_name: str = "") -> int
             if row_profile != target_profile:
                 continue
 
-        raw_title = str(row.get("Title") or row.get("Show Name") or "").strip()
+        supplemental = str(row.get("Supplemental Video Type") or "").strip()
+        if supplemental:
+            continue
+
+        if _parse_duration_seconds(row.get("Duration")) < min_duration_seconds:
+            continue
+
+        raw_title = str(
+            row.get("Title Name") or row.get("Title") or row.get("Show Name") or ""
+        ).strip()
         if not raw_title:
             continue
 
@@ -101,7 +168,7 @@ def import_netflix_viewing_csv(file_bytes: bytes, profile_name: str = "") -> int
             continue
         seen_entries.add(dedupe_key)
 
-        upsert_title(
+        records.append(
             TitleRecord(
                 title=clean_title,
                 media_type=media_type,
@@ -109,15 +176,19 @@ def import_netflix_viewing_csv(file_bytes: bytes, profile_name: str = "") -> int
                 notes="Imported from Netflix viewing history",
             )
         )
-        count += 1
-    return count
+
+    return upsert_titles_batch(records, on_progress=on_record_progress)
 
 
-def import_netflix_ratings_csv(file_bytes: bytes, profile_name: str = "") -> int:
+def import_netflix_ratings_csv(
+    file_bytes: bytes,
+    profile_name: str = "",
+    on_record_progress: RecordProgressFn = None,
+) -> int:
     text = file_bytes.decode("utf-8-sig", errors="replace")
     reader = csv.DictReader(io.StringIO(text))
     target_profile = profile_name.strip().lower()
-    count = 0
+    records: list[TitleRecord] = []
 
     for row in reader:
         if target_profile:
@@ -125,26 +196,51 @@ def import_netflix_ratings_csv(file_bytes: bytes, profile_name: str = "") -> int
             if row_profile != target_profile:
                 continue
 
-        raw_title = str(row.get("Title") or row.get("Show Name") or "").strip()
+        raw_title = str(
+            row.get("Title Name") or row.get("Title") or row.get("Show Name") or ""
+        ).strip()
         if not raw_title:
             continue
 
         media_type, clean_title = _split_netflix_series(raw_title)
+        rating_type = str(row.get("Rating Type") or "").strip().lower()
+        star_raw = str(row.get("Star Value") or "").strip()
         thumb_raw = (
-            str(row.get("Thumb Rating") or row.get("Rating") or "").strip().lower()
+            str(
+                row.get("Thumbs Value")
+                or row.get("Thumb Rating")
+                or row.get("Rating")
+                or ""
+            )
+            .strip()
+            .lower()
         )
 
-        if thumb_raw in ("2", "thumbs_up", "like", "liked", "love"):
-            status: TitleStatus = "liked"
-            rating: float | None = 8.5
+        status: TitleStatus = "watched"
+        rating: float | None = None
+
+        if rating_type == "star" and star_raw:
+            star_val = _parse_optional_float(star_raw)
+            if star_val is not None:
+                rating = round(max(1.0, min(10.0, star_val * 2.0)), 1)
+                status = _infer_status_from_rating(rating)
+        elif thumb_raw in ("3", "thumbs_up_double", "love"):
+            status = "liked"
+            rating = 9.5
+        elif thumb_raw in ("2", "thumbs_up", "like", "liked"):
+            status = "liked"
+            rating = 8.5
         elif thumb_raw in ("1", "thumbs_down", "dislike", "disliked"):
             status = "disliked"
             rating = 3.0
-        else:
+        elif thumb_raw in ("0", "none", ""):
             status = "watched"
+            rating = None
+        else:
             rating = _parse_optional_float(thumb_raw)
+            status = _infer_status_from_rating(rating)
 
-        upsert_title(
+        records.append(
             TitleRecord(
                 title=clean_title,
                 media_type=media_type,
@@ -153,16 +249,19 @@ def import_netflix_ratings_csv(file_bytes: bytes, profile_name: str = "") -> int
                 notes="Imported from Netflix ratings",
             )
         )
-        count += 1
-    return count
+
+    return upsert_titles_batch(records, on_progress=on_record_progress)
 
 
-def import_reviews_json(file_bytes: bytes) -> int:
+def import_reviews_json(
+    file_bytes: bytes,
+    on_record_progress: RecordProgressFn = None,
+) -> int:
     parsed = json.loads(file_bytes.decode("utf-8", errors="replace"))
     if not isinstance(parsed, list):
         raise ValueError("Expected a JSON list of review objects.")
 
-    count = 0
+    records: list[TitleRecord] = []
     for raw_item in parsed:
         if not isinstance(raw_item, dict):
             continue
@@ -177,7 +276,7 @@ def import_reviews_json(file_bytes: bytes) -> int:
         review_text = str(raw_item.get("review_text") or "").strip()
         notes = str(raw_item.get("notes") or "").strip()
 
-        upsert_title(
+        records.append(
             TitleRecord(
                 title=title,
                 media_type=media_type,
@@ -188,36 +287,45 @@ def import_reviews_json(file_bytes: bytes) -> int:
                 status=_infer_status_from_rating(rating),
             )
         )
-        count += 1
-    return count
+
+    return upsert_titles_batch(records, on_progress=on_record_progress)
 
 
 def import_file_bytes(
     filename: str,
     raw_bytes: bytes,
     nf_profile: str = "",
+    on_record_progress: RecordProgressFn = None,
 ) -> tuple[str, int]:
     """Routes a single uploaded or folder-scanned file to the appropriate importer."""
     lower_name = filename.strip().lower()
 
     if lower_name.endswith(".json"):
-        return "import_reviews_json", import_reviews_json(raw_bytes)
+        return "import_reviews_json", import_reviews_json(
+            raw_bytes, on_record_progress=on_record_progress
+        )
     if lower_name.endswith(".csv"):
-        if "rating" in lower_name:
-            if "netflix" in lower_name:
-                return (
-                    "import_netflix_ratings_csv",
-                    import_netflix_ratings_csv(raw_bytes, profile_name=nf_profile),
-                )
-            return "import_imdb_ratings_csv", import_imdb_ratings_csv(raw_bytes)
-        if "netflix" in lower_name:
+        kind = _detect_csv_kind(filename, raw_bytes)
+        if kind == "netflix_ratings":
+            return (
+                "import_netflix_ratings_csv",
+                import_netflix_ratings_csv(
+                    raw_bytes,
+                    profile_name=nf_profile,
+                    on_record_progress=on_record_progress,
+                ),
+            )
+        if kind == "netflix_viewing":
             return (
                 "import_netflix_viewing_csv",
-                import_netflix_viewing_csv(raw_bytes, profile_name=nf_profile),
+                import_netflix_viewing_csv(
+                    raw_bytes,
+                    profile_name=nf_profile,
+                    on_record_progress=on_record_progress,
+                ),
             )
-        return (
-            "import_imdb_ratings_csv (fallback)",
-            import_imdb_ratings_csv(raw_bytes),
+        return "import_imdb_ratings_csv", import_imdb_ratings_csv(
+            raw_bytes, on_record_progress=on_record_progress
         )
 
     raise ValueError(f"Unsupported file extension for '{filename}'")

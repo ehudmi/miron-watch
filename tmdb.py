@@ -5,15 +5,29 @@ import os
 import re
 from typing import cast
 import requests
-from models import EnrichedRecommendation, MediaType, TasteSettings, TitleRecord
+from models import (
+    EnrichedRecommendation,
+    MediaType,
+    TasteSettings,
+    TitleRecord,
+    TmdbCandidate,
+)
 
 TMDB_BASE_URL = "https://api.themoviedb.org/3"
 TMDB_IMG_BASE = "https://image.tmdb.org/t/p/w500"
 
 
 @dataclass
+class UnmatchedTitleEntry:
+    record: TitleRecord
+    candidates: list[TmdbCandidate] = field(default_factory=list)
+    reason: str = "No confident TMDB match"
+
+
+@dataclass
 class BackfillReport:
     updated_records: list[TitleRecord] = field(default_factory=list)
+    unmatched: list[UnmatchedTitleEntry] = field(default_factory=list)
     scanned: int = 0
     skipped_complete: int = 0
     tmdb_found: int = 0
@@ -34,7 +48,7 @@ def _tmdb_headers() -> dict[str, str]:
 def _clean_search_title(title: str) -> str:
     cleaned = re.sub(r"\s*\([^)]*subtitled[^)]*\)", "", title, flags=re.IGNORECASE)
     cleaned = re.sub(
-        r"(?:,?\s*[-–—:]?\s*|\s+)(?:season|series|part|volume|vol\.?)\s*(?:#?\d+|one|two|three|four|five|six|seven|eight|nine|ten)\b.*$",
+        r"(?:,?\s*[-–—:]\s*|\s+)(?:season|series|part|volume|vol\.?)\s*(?:#?\d+|one|two|three|four|five|six|seven|eight|nine|ten)\b.*$",
         "",
         cleaned,
         flags=re.IGNORECASE,
@@ -112,51 +126,187 @@ def fetch_imdb_id_from_tmdb(
             client.close()
 
 
-def _lookup_tmdb_id(
+def _parse_candidate(
+    item: dict[str, object], mtype: MediaType, fallback_title: str
+) -> TmdbCandidate | None:
+    raw_id = item.get("id")
+    if not isinstance(raw_id, (int, float)):
+        return None
+    cand_title = str(
+        item.get("name" if mtype == "tv" else "title")
+        or item.get("title")
+        or item.get("name")
+        or fallback_title
+    ).strip()
+    cand_year = _extract_year(item, mtype)
+    raw_vote = item.get("vote_average")
+    cand_rating = (
+        round(float(raw_vote), 1)
+        if isinstance(raw_vote, (int, float)) and float(raw_vote) > 0
+        else None
+    )
+    poster_path = str(item.get("poster_path") or "").strip()
+    poster_url = f"{TMDB_IMG_BASE}{poster_path}" if poster_path else None
+    overview = str(item.get("overview") or "").strip()
+    return TmdbCandidate(
+        tmdb_id=int(raw_id),
+        media_type=mtype,
+        title=cand_title,
+        year=cand_year,
+        rating=cand_rating,
+        overview=overview,
+        poster_url=poster_url,
+    )
+
+
+def search_candidates(
+    title: str,
+    media_type: MediaType | None = None,
+    year: int | None = None,
+    limit: int = 6,
+) -> list[TmdbCandidate]:
+    """Searches TMDB for candidate matches (Kodi-style picker)."""
+    headers = _tmdb_headers()
+    types_to_query: list[MediaType] = (
+        [media_type, "movie" if media_type == "tv" else "tv"]
+        if media_type
+        else ["tv", "movie"]
+    )
+    queries = list(dict.fromkeys([title.strip(), _clean_search_title(title)]))
+    candidates: list[TmdbCandidate] = []
+    seen: set[tuple[MediaType, int]] = set()
+
+    with requests.Session() as client:
+        for mtype in types_to_query:
+            for q in queries:
+                if not q:
+                    continue
+                params: dict[str, str | int] = {"query": q, "include_adult": "false"}
+                if year is not None:
+                    year_param = (
+                        "first_air_date_year"
+                        if mtype == "tv"
+                        else "primary_release_year"
+                    )
+                    params[year_param] = year
+
+                resp = client.get(
+                    f"{TMDB_BASE_URL}/search/{mtype}",
+                    headers=headers,
+                    params=params,
+                    timeout=8,
+                )
+                if resp.status_code != 200:
+                    continue
+
+                payload: object = resp.json()
+                results = payload.get("results") if isinstance(payload, dict) else None
+                if not isinstance(results, list):
+                    continue
+
+                for item in results:
+                    if not isinstance(item, dict):
+                        continue
+                    cand = _parse_candidate(item, mtype, title)
+                    if cand is None:
+                        continue
+                    key = (cand.media_type, cand.tmdb_id)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    candidates.append(cand)
+                    if len(candidates) >= limit:
+                        return candidates
+
+    return candidates
+
+
+def resolve_candidate_record(
+    record: TitleRecord,
+    candidate: TmdbCandidate,
+) -> TitleRecord:
+    """Overwrites canonical title, media_type, release_year, tmdb_id, imdb_id, and tmdb_rating."""
+    headers = _tmdb_headers()
+    with requests.Session() as client:
+        imdb_id = record.imdb_id or fetch_imdb_id_from_tmdb(
+            candidate.tmdb_id, candidate.media_type, client, headers
+        )
+    return TitleRecord(
+        id=record.id,
+        title=candidate.title,
+        media_type=candidate.media_type,
+        release_year=candidate.year or record.release_year,
+        rating=record.rating,
+        tmdb_rating=candidate.rating,
+        notes=record.notes,
+        review_text=record.review_text,
+        status=record.status,
+        is_wildcard=record.is_wildcard,
+        reason=record.reason,
+        imdb_id=imdb_id,
+        tmdb_id=candidate.tmdb_id,
+    )
+
+
+def _lookup_canonical_match(
     client: requests.Session,
     headers: dict[str, str],
-    title: str,
-    media_type: MediaType,
-    year: int | None,
-) -> tuple[int | None, int | None]:
-    endpoint = "tv" if media_type == "tv" else "movie"
-    queries = list(dict.fromkeys([title.strip(), _clean_search_title(title)]))
+    rec: TitleRecord,
+) -> tuple[TmdbCandidate | None, list[TmdbCandidate]]:
+    preferred: MediaType = rec.media_type
+    secondary: MediaType = "tv" if preferred == "movie" else "movie"
+    queries = list(dict.fromkeys([rec.title.strip(), _clean_search_title(rec.title)]))
+    collected: list[TmdbCandidate] = []
+    seen: set[tuple[MediaType, int]] = set()
 
-    for q in queries:
-        if not q:
-            continue
-        params: dict[str, str | int] = {"query": q, "include_adult": "false"}
-        if year is not None:
-            year_param = (
-                "first_air_date_year" if media_type == "tv" else "primary_release_year"
+    for mtype in (preferred, secondary):
+        for q in queries:
+            if not q:
+                continue
+            params: dict[str, str | int] = {"query": q, "include_adult": "false"}
+            if rec.release_year is not None:
+                year_param = (
+                    "first_air_date_year" if mtype == "tv" else "primary_release_year"
+                )
+                params[year_param] = rec.release_year
+
+            resp = client.get(
+                f"{TMDB_BASE_URL}/search/{mtype}",
+                headers=headers,
+                params=params,
+                timeout=8,
             )
-            params[year_param] = year
+            if resp.status_code != 200:
+                continue
 
-        resp = client.get(
-            f"{TMDB_BASE_URL}/search/{endpoint}",
-            headers=headers,
-            params=params,
-            timeout=8,
-        )
-        if resp.status_code != 200:
-            continue
+            payload: object = resp.json()
+            results = payload.get("results") if isinstance(payload, dict) else None
+            if not isinstance(results, list):
+                continue
 
-        payload: object = resp.json()
-        if not isinstance(payload, dict):
-            continue
-        results_obj = payload.get("results")
-        if not isinstance(results_obj, list) or not results_obj:
-            continue
+            for item in results:
+                if not isinstance(item, dict):
+                    continue
+                cand = _parse_candidate(item, mtype, rec.title)
+                if cand is None:
+                    continue
+                key = (cand.media_type, cand.tmdb_id)
+                if key not in seen:
+                    seen.add(key)
+                    collected.append(cand)
 
-        first_match = results_obj[0]
-        if not isinstance(first_match, dict):
-            continue
-        raw_id = first_match.get("id")
-        if isinstance(raw_id, (int, float)):
-            found_year = _extract_year(first_match, media_type) or year
-            return int(raw_id), found_year
+            if collected:
+                top = collected[0]
+                norm_q = q.lower()
+                norm_cand = top.title.lower()
+                if (
+                    norm_cand == norm_q
+                    or norm_cand.startswith(norm_q)
+                    or norm_q.startswith(norm_cand)
+                ):
+                    return top, collected[:6]
 
-    return None, year
+    return None, collected[:6]
 
 
 def search_and_enrich(
@@ -257,7 +407,7 @@ def search_and_enrich(
         poster_path = str(
             first_match.get("poster_path") or details.get("poster_path") or ""
         ).strip()
-        poster_url = f"{TMDB_IMG_BASE}{poster_path}" if poster_path else ""
+        poster_url = f"{TMDB_IMG_BASE}{poster_path}" if poster_path else None
 
         streaming = _fetch_watch_providers(
             client, headers, tmdb_id, media_type, settings.region
@@ -290,7 +440,11 @@ def backfill_missing_ids(
     pending: list[TitleRecord] = []
     for rec in records:
         report.scanned += 1
-        if rec.tmdb_id is not None and rec.imdb_id is not None:
+        if (
+            rec.tmdb_id is not None
+            and rec.imdb_id is not None
+            and rec.tmdb_rating is not None
+        ):
             report.skipped_complete += 1
         else:
             pending.append(rec)
@@ -302,50 +456,52 @@ def backfill_missing_ids(
             f"Skipping {report.skipped_complete} complete entries...",
         )
 
-    def _worker(rec: TitleRecord) -> tuple[TitleRecord | None, bool, bool, str | None]:
-        tmdb_id = rec.tmdb_id
-        resolved_year = rec.release_year
+    def _worker(
+        rec: TitleRecord,
+    ) -> tuple[TitleRecord | None, UnmatchedTitleEntry | None, bool, bool, str | None]:
         got_tmdb = False
         got_imdb = False
 
         try:
             with requests.Session() as client:
-                if tmdb_id is None:
-                    found_id, found_year = _lookup_tmdb_id(
-                        client, headers, rec.title, rec.media_type, rec.release_year
+                best_cand, cands = _lookup_canonical_match(client, headers, rec)
+                if best_cand is None:
+                    return (
+                        None,
+                        UnmatchedTitleEntry(
+                            record=rec,
+                            candidates=cands,
+                            reason=f"No confident match for '{rec.title}'",
+                        ),
+                        False,
+                        False,
+                        f"Needs review: {rec.title} ({rec.media_type})",
                     )
-                    if found_id is not None:
-                        tmdb_id = found_id
-                        resolved_year = found_year
-                        got_tmdb = True
-                    else:
-                        return (
-                            None,
-                            False,
-                            False,
-                            f"No TMDB match: {rec.title} ({rec.media_type})",
-                        )
+
+                tmdb_id = best_cand.tmdb_id
+                if rec.tmdb_id != tmdb_id:
+                    got_tmdb = True
 
                 imdb_id = rec.imdb_id
-                if imdb_id is None and tmdb_id is not None:
+                if imdb_id is None:
                     fetched_imdb = fetch_imdb_id_from_tmdb(
-                        tmdb_id, rec.media_type, client, headers
+                        tmdb_id, best_cand.media_type, client, headers
                     )
                     if fetched_imdb:
                         imdb_id = fetched_imdb
                         got_imdb = True
 
-            if (
-                tmdb_id != rec.tmdb_id
-                or imdb_id != rec.imdb_id
-                or resolved_year != rec.release_year
-            ):
                 updated = TitleRecord(
                     id=rec.id,
-                    title=rec.title,
-                    media_type=rec.media_type,
-                    release_year=resolved_year,
+                    title=best_cand.title,
+                    media_type=best_cand.media_type,
+                    release_year=best_cand.year or rec.release_year,
                     rating=rec.rating,
+                    tmdb_rating=(
+                        best_cand.rating
+                        if best_cand.rating is not None
+                        else rec.tmdb_rating
+                    ),
                     notes=rec.notes,
                     review_text=rec.review_text,
                     status=rec.status,
@@ -354,19 +510,20 @@ def backfill_missing_ids(
                     imdb_id=imdb_id,
                     tmdb_id=tmdb_id,
                 )
-                return updated, got_tmdb, got_imdb, None
-            return None, got_tmdb, got_imdb, None
+                return updated, None, got_tmdb, got_imdb, None
         except Exception as exc:
-            return None, False, False, f"Error on '{rec.title}': {exc}"
+            return None, None, False, False, f"Error on '{rec.title}': {exc}"
 
     completed_count = report.skipped_complete
     with ThreadPoolExecutor(max_workers=6) as executor:
         futures = [executor.submit(_worker, rec) for rec in pending]
         for fut in as_completed(futures):
             completed_count += 1
-            updated_rec, got_tmdb, got_imdb, err_msg = fut.result()
+            updated_rec, unmatched_entry, got_tmdb, got_imdb, err_msg = fut.result()
             if updated_rec is not None:
                 report.updated_records.append(updated_rec)
+            if unmatched_entry is not None:
+                report.unmatched.append(unmatched_entry)
             if got_tmdb:
                 report.tmdb_found += 1
             if got_imdb:

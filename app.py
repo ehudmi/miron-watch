@@ -12,6 +12,7 @@ from db import (
     init_db,
     list_titles,
     load_settings,
+    save_canonical_record,
     save_settings,
     upsert_title,
 )
@@ -27,9 +28,16 @@ from models import (
     TasteSettings,
     TitleRecord,
     TitleStatus,
+    TmdbCandidate,
 )
 from recommender import generate_recommendations
-from tmdb import backfill_missing_ids, search_and_enrich
+from tmdb import (
+    UnmatchedTitleEntry,
+    backfill_missing_ids,
+    resolve_candidate_record,
+    search_and_enrich,
+    search_candidates,
+)
 from ui_helpers import handle_empty_library, parse_csv_tokens, run_batch_import
 
 st.set_page_config(page_title="MironWatch — Personal Taste Engine", layout="wide")
@@ -39,6 +47,8 @@ if "recs" not in st.session_state:
     st.session_state.recs = []  # list[EnrichedRecommendation]
 if "taste_summary" not in st.session_state:
     st.session_state.taste_summary = ""
+if "unmatched_queue" not in st.session_state:
+    st.session_state.unmatched_queue = []  # list[UnmatchedTitleEntry]
 
 
 st.title("MironWatch — Personal Movie & TV Engine")
@@ -203,6 +213,7 @@ with tab_rec:
                         media_type=item.media_type,
                         release_year=item.year,
                         rating=8.5,
+                        tmdb_rating=item.rating,
                         status="liked",
                         is_wildcard=item.is_wildcard,
                         reason=item.match_reason,
@@ -217,6 +228,7 @@ with tab_rec:
                         media_type=item.media_type,
                         release_year=item.year,
                         rating=7.5,
+                        tmdb_rating=item.rating,
                         status="watched",
                         is_wildcard=item.is_wildcard,
                         reason=item.match_reason,
@@ -231,6 +243,7 @@ with tab_rec:
                         media_type=item.media_type,
                         release_year=item.year,
                         rating=3.0,
+                        tmdb_rating=item.rating,
                         status="disliked",
                         is_wildcard=item.is_wildcard,
                         reason=item.match_reason,
@@ -293,20 +306,26 @@ with tab_import:
     st.caption(f"Folder: `{imports_dir}`")
 
     if st.button("Scan & Import Files From data/imports"):
-        progress_bar = st.progress(0, text="Scanning import folder...")
+        file_bar = st.progress(0, text="Scanning import folder...")
+        record_bar = st.progress(0, text="Waiting for records...")
         status_slot = st.empty()
 
-        def _update_import_ui(current: int, total: int, label: str) -> None:
-            pct = min(1.0, current / max(1, total))
-            progress_bar.progress(pct, text=label)
+        def _update_file_ui(current: int, total: int, label: str) -> None:
+            file_bar.progress(min(1.0, current / max(1, total)), text=label)
+            record_bar.progress(0, text=f"Preparing {label}...")
+
+        def _update_record_ui(current: int, total: int, label: str) -> None:
+            record_bar.progress(min(1.0, current / max(1, total)), text=label)
             status_slot.caption(label)
 
         total_imported, debug_lines = run_batch_import(
             imports_dir=imports_dir,
             nf_profile=nf_profile,
-            on_progress=_update_import_ui,
+            on_file_progress=_update_file_ui,
+            on_record_progress=_update_record_ui,
         )
-        progress_bar.empty()
+        file_bar.empty()
+        record_bar.empty()
         status_slot.empty()
 
         st.success(
@@ -340,18 +359,24 @@ with tab_lib:
             report = backfill_missing_ids(
                 records, current_settings, on_progress=_update_ui
             )
+            total_merged_dups = 0
             for updated_rec in report.updated_records:
-                upsert_title(updated_rec)
+                _, merged_here = save_canonical_record(updated_rec)
+                total_merged_dups += merged_here
+
+            st.session_state.unmatched_queue = report.unmatched
 
             progress_bar.empty()
             status_slot.empty()
             st.success(
-                f"Done: scanned {report.scanned}, updated {len(report.updated_records)} "
+                f"Done: scanned {report.scanned}, canonicalized {len(report.updated_records)}, "
+                f"auto-merged {total_merged_dups} duplicates, "
+                f"queued {len(report.unmatched)} for manual pick "
                 f"(TMDB +{report.tmdb_found}, IMDb +{report.imdb_found}, "
                 f"already complete {report.skipped_complete})."
             )
             if report.errors:
-                with st.expander(f"Lookup notes / misses ({len(report.errors)})"):
+                with st.expander(f"Lookup notes ({len(report.errors)})"):
                     for err in report.errors[:25]:
                         st.write(f"- {err}")
 
@@ -366,6 +391,88 @@ with tab_lib:
         wipe_msg = st.session_state.pop("wipe_status_msg", "")
         if wipe_msg:
             st.success(wipe_msg)
+
+    unmatched_queue: list[UnmatchedTitleEntry] = st.session_state.unmatched_queue
+    if unmatched_queue:
+        st.divider()
+        st.subheader(f"Resolve Unmatched Titles ({len(unmatched_queue)} remaining)")
+        st.caption(
+            "Select the right TMDB match (Kodi-style) to overwrite canonical title, media type, IDs, and TMDB reference rating while preserving your personal rating/reviews."
+        )
+
+        remaining_entries: list[UnmatchedTitleEntry] = []
+        applied_count = 0
+        merged_from_picker = 0
+
+        for idx, entry in enumerate(unmatched_queue):
+            rec = entry.record
+            rec_key = f"{rec.id or idx}_{idx}"
+            with st.expander(
+                f"{rec.title} [{rec.media_type.upper()}, {rec.release_year or 'n/a'}] — {entry.reason}",
+                expanded=idx < 5,
+            ):
+                custom_q = st.text_input(
+                    "Refine search query",
+                    value=rec.title,
+                    key=f"pick_q_{rec_key}",
+                )
+                custom_yr = st.number_input(
+                    "Year filter (0 = any)",
+                    min_value=0,
+                    max_value=datetime.now().year,
+                    value=rec.release_year or 0,
+                    key=f"pick_yr_{rec_key}",
+                )
+                if st.button("Search TMDB Candidates", key=f"pick_search_{rec_key}"):
+                    entry.candidates = search_candidates(
+                        title=custom_q,
+                        media_type=rec.media_type,
+                        year=int(custom_yr) if custom_yr > 0 else None,
+                        limit=6,
+                    )
+
+                if entry.candidates:
+                    choice_map: dict[str, TmdbCandidate | None] = {
+                        "Skip / Keep as-is": None
+                    }
+                    for c in entry.candidates:
+                        yr_txt = str(c.year) if c.year else "n/a"
+                        rt_txt = f"{c.rating}/10" if c.rating is not None else "n/a"
+                        label = f"[{c.media_type.upper()}] {c.title} ({yr_txt}) · TMDB {rt_txt} [id:{c.tmdb_id}]"
+                        choice_map[label] = c
+
+                    selected_choice = st.radio(
+                        "Choose match",
+                        options=list(choice_map.keys()),
+                        key=f"pick_radio_{rec_key}",
+                    )
+                    chosen_cand = choice_map[selected_choice]
+                    if chosen_cand is not None:
+                        if chosen_cand.poster_url:
+                            st.image(chosen_cand.poster_url, width=120)
+                        if chosen_cand.overview:
+                            st.caption(chosen_cand.overview)
+
+                    if st.button("Apply Match", key=f"pick_apply_{rec_key}"):
+                        if chosen_cand is not None:
+                            resolved = resolve_candidate_record(rec, chosen_cand)
+                            _, merged_n = save_canonical_record(resolved)
+                            applied_count += 1
+                            merged_from_picker += merged_n
+                        continue
+                else:
+                    st.write(
+                        "No candidates returned yet—try refining the search query."
+                    )
+
+            remaining_entries.append(entry)
+
+        if applied_count > 0:
+            st.session_state.unmatched_queue = remaining_entries
+            st.success(
+                f"Applied {applied_count} match(es) and merged {merged_from_picker} duplicate(s)."
+            )
+            st.rerun()
 
     if records:
         st.dataframe(
