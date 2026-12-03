@@ -1,7 +1,12 @@
+import os
 from pathlib import Path
+from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env")
+
 DB_PATH = BASE_DIR / "cine_taste.db"
+NETFLIX_PROFILE = os.environ.get("NETFLIX_PROFILE", "").strip()
 
 DEFAULT_REGION = "IL"
 DEFAULT_BATCH_SIZE = 6

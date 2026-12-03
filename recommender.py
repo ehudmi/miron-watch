@@ -78,6 +78,17 @@ def generate_recommendations(
             f"status={item.status}, rating={item.rating}{note_snippet}{review_snippet}"
         )
 
+    countries_str = (
+        ", ".join(settings.excluded_countries)
+        if settings.excluded_countries
+        else "None"
+    )
+    langs_str = (
+        ", ".join(settings.excluded_languages)
+        if settings.excluded_languages
+        else "None"
+    )
+
     prompt = f"""
 Analyze the user's viewing history, ratings, notes, and written reviews, then recommend {count} distinct movies or TV series.
 Split the batch into:
@@ -85,7 +96,9 @@ Split the batch into:
 - {wildcard_count} wildcard/surprise picks (is_wildcard=true): experiment with unfamiliar eras, styles, or adjacent genres while respecting all hard exclusions.
 
 Hard exclusions (NEVER violate):
-{settings.excluded_notes or "None"}
+- Excluded country codes: {countries_str}
+- Excluded original language codes: {langs_str}
+- Additional rules: {settings.excluded_notes or "None"}
 
 Do NOT recommend anything already seen or listed below:
 {", ".join(excluded_titles) if excluded_titles else "None"}

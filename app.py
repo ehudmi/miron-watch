@@ -2,9 +2,11 @@ from datetime import datetime
 from pathlib import Path
 from dotenv import load_dotenv
 import streamlit as st
-from config import BASE_DIR
+
+load_dotenv()
+
+from config import BASE_DIR, NETFLIX_PROFILE
 from db import (
-    clear_all_titles,
     consolidate_tv_series,
     delete_title_by_id,
     init_db,
@@ -28,15 +30,7 @@ from models import (
 )
 from recommender import generate_recommendations
 from tmdb import backfill_missing_ids, search_and_enrich
-
-load_dotenv()
-
-
-def _handle_empty_library() -> None:
-    removed = clear_all_titles()
-    st.session_state["confirm_wipe_db"] = False
-    st.session_state["wipe_status_msg"] = f"Cleared {removed} entries from SQLite."
-
+from ui_helpers import handle_empty_library, parse_csv_tokens, run_batch_import
 
 st.set_page_config(page_title="MironWatch — Personal Taste Engine", layout="wide")
 init_db()
@@ -45,15 +39,6 @@ if "recs" not in st.session_state:
     st.session_state.recs = []  # list[EnrichedRecommendation]
 if "taste_summary" not in st.session_state:
     st.session_state.taste_summary = ""
-
-
-def _parse_csv_tokens(raw_text: str, uppercase: bool = False) -> list[str]:
-    tokens: list[str] = []
-    for part in raw_text.split(","):
-        cleaned = part.strip()
-        if cleaned:
-            tokens.append(cleaned.upper() if uppercase else cleaned.lower())
-    return tokens
 
 
 st.title("MironWatch — Personal Movie & TV Engine")
@@ -99,8 +84,8 @@ with st.sidebar:
         updated_settings = TasteSettings(
             surprise_pct=int(surprise_val),
             region=region_val,
-            excluded_countries=_parse_csv_tokens(excl_countries_str, uppercase=True),
-            excluded_languages=_parse_csv_tokens(excl_langs_str, uppercase=False),
+            excluded_countries=parse_csv_tokens(excl_countries_str, uppercase=True),
+            excluded_languages=parse_csv_tokens(excl_langs_str, uppercase=False),
             excluded_notes=excl_notes_val.strip(),
         )
         save_settings(updated_settings)
@@ -276,6 +261,7 @@ with tab_import:
     st.subheader("3. Import Netflix Archive CSVs (Filtered by Profile)")
     nf_profile: str = st.text_input(
         "Your Netflix Profile Name (leave blank to import all profiles)",
+        value=NETFLIX_PROFILE,
         placeholder="e.g., Miron",
         key="nf_profile_input",
     )
@@ -307,32 +293,28 @@ with tab_import:
     st.caption(f"Folder: `{imports_dir}`")
 
     if st.button("Scan & Import Files From data/imports"):
-        total_imported: int = 0
-        for file_path in sorted(imports_dir.iterdir()):
-            if not file_path.is_file():
-                continue
-            raw_bytes = file_path.read_bytes()
-            lower_name = file_path.name.lower()
+        progress_bar = st.progress(0, text="Scanning import folder...")
+        status_slot = st.empty()
 
-            if lower_name.endswith(".json"):
-                total_imported += import_reviews_json(raw_bytes)
-            elif "rating" in lower_name and lower_name.endswith(".csv"):
-                if "netflix" in lower_name:
-                    total_imported += import_netflix_ratings_csv(
-                        raw_bytes, profile_name=nf_profile
-                    )
-                else:
-                    total_imported += import_imdb_ratings_csv(raw_bytes)
-            elif "netflix" in lower_name and lower_name.endswith(".csv"):
-                total_imported += import_netflix_viewing_csv(
-                    raw_bytes, profile_name=nf_profile
-                )
-            elif lower_name.endswith(".csv"):
-                total_imported += import_imdb_ratings_csv(raw_bytes)
+        def _update_import_ui(current: int, total: int, label: str) -> None:
+            pct = min(1.0, current / max(1, total))
+            progress_bar.progress(pct, text=label)
+            status_slot.caption(label)
+
+        total_imported, debug_lines = run_batch_import(
+            imports_dir=imports_dir,
+            nf_profile=nf_profile,
+            on_progress=_update_import_ui,
+        )
+        progress_bar.empty()
+        status_slot.empty()
 
         st.success(
             f"Processed `data/imports` folder — imported/updated {total_imported} records."
         )
+        with st.expander("Import debug log", expanded=total_imported == 0):
+            for line in debug_lines:
+                st.write(line)
 
 with tab_lib:
     records: list[TitleRecord] = list_titles()
@@ -378,7 +360,7 @@ with tab_lib:
         st.button(
             "Empty Library",
             disabled=not confirm_wipe,
-            on_click=_handle_empty_library,
+            on_click=handle_empty_library,
             width="stretch",
         )
         wipe_msg = st.session_state.pop("wipe_status_msg", "")

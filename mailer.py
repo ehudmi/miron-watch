@@ -41,10 +41,14 @@ def send_digest_email(
             if item.streaming
             else f"Not listed on flatrate streaming in {safe_region}"
         )
+        has_valid_poster = bool(
+            item.poster_url
+            and item.poster_url.strip().lower().startswith(("https://", "http://"))
+        )
         poster_block = (
-            f'<img src="{html.escape(item.poster_url)}" alt="{html.escape(item.title)}" '
+            f'<img src="{html.escape(item.poster_url or "")}" alt="{html.escape(item.title)}" '
             f'style="width:110px;border-radius:6px;display:block;margin-bottom:8px;" />'
-            if item.poster_url
+            if has_valid_poster
             else ""
         )
 

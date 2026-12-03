@@ -91,7 +91,6 @@ def import_netflix_viewing_csv(file_bytes: bytes, profile_name: str = "") -> int
             if row_profile != target_profile:
                 continue
 
-        # Netflix exports use "Title" in quick CSVs and "Title" or "Show Name" in archive CSVs
         raw_title = str(row.get("Title") or row.get("Show Name") or "").strip()
         if not raw_title:
             continue
@@ -191,3 +190,34 @@ def import_reviews_json(file_bytes: bytes) -> int:
         )
         count += 1
     return count
+
+
+def import_file_bytes(
+    filename: str,
+    raw_bytes: bytes,
+    nf_profile: str = "",
+) -> tuple[str, int]:
+    """Routes a single uploaded or folder-scanned file to the appropriate importer."""
+    lower_name = filename.strip().lower()
+
+    if lower_name.endswith(".json"):
+        return "import_reviews_json", import_reviews_json(raw_bytes)
+    if lower_name.endswith(".csv"):
+        if "rating" in lower_name:
+            if "netflix" in lower_name:
+                return (
+                    "import_netflix_ratings_csv",
+                    import_netflix_ratings_csv(raw_bytes, profile_name=nf_profile),
+                )
+            return "import_imdb_ratings_csv", import_imdb_ratings_csv(raw_bytes)
+        if "netflix" in lower_name:
+            return (
+                "import_netflix_viewing_csv",
+                import_netflix_viewing_csv(raw_bytes, profile_name=nf_profile),
+            )
+        return (
+            "import_imdb_ratings_csv (fallback)",
+            import_imdb_ratings_csv(raw_bytes),
+        )
+
+    raise ValueError(f"Unsupported file extension for '{filename}'")

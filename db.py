@@ -28,9 +28,9 @@ def strip_season_suffix(title: str, media_type: MediaType) -> str:
         return cleaned
 
     patterns = [
-        r"\s*[-–—:]\s*(?:season|series|part|volume|vol\.?)\s*\d+.*$",
-        r"\s*\((?:season|series|part|volume|vol\.?)\s*\d+[^)]*\)\s*$",
-        r"\s*\[(?:season|series|part|volume|vol\.?)\s*\d+[^\]]*\]\s*$",
+        r"(?:,?\s*[-–—:]\s*|\s+)(?:season|series|part|volume|vol\.?)\s*(?:#?\d+|one|two|three|four|five|six|seven|eight|nine|ten)\b.*$",
+        r"\s*\((?:season|series|part|volume|vol\.?)\s*[^)]*\)\s*$",
+        r"\s*\[(?:season|series|part|volume|vol\.?)\s*[^\]]*\]\s*$",
         r"\s+s\d{1,2}(?:e\d{1,2})?\b.*$",
         r"\s*[-–—:]\s*(?:behind the scenes|making of|bonus(?:\s+\w+)?|specials?(?:\s+\w+)?|extras?|featurette|deleted scenes|bloopers|recap)\b.*$",
         r"\s*[\(\[](?:behind the scenes|making of|bonus(?:\s+\w+)?|specials?(?:\s+\w+)?|extras?|featurette|deleted scenes|bloopers|recap)[^\)\]]*[\)\]]\s*$",
@@ -173,6 +173,8 @@ def save_settings(settings: TasteSettings) -> None:
 
 
 def _find_existing_id(conn: sqlite3.Connection, record: TitleRecord) -> int | None:
+    clean_title = strip_season_suffix(record.title, record.media_type)
+
     if record.imdb_id:
         row: tuple[object] | None = conn.execute(
             "SELECT id FROM titles WHERE imdb_id = ? LIMIT 1",
@@ -185,10 +187,12 @@ def _find_existing_id(conn: sqlite3.Connection, record: TitleRecord) -> int | No
         row_year: tuple[object] | None = conn.execute(
             """
             SELECT id FROM titles
-            WHERE media_type = ? AND LOWER(TRIM(title)) = LOWER(TRIM(?)) AND release_year = ?
+            WHERE media_type = ?
+              AND LOWER(TRIM(title)) IN (LOWER(TRIM(?)), LOWER(TRIM(?)))
+              AND release_year = ?
             LIMIT 1
             """,
-            (record.media_type, record.title, record.release_year),
+            (record.media_type, record.title, clean_title, record.release_year),
         ).fetchone()
         if row_year is not None and isinstance(row_year[0], (int, float)):
             return int(row_year[0])
@@ -196,12 +200,13 @@ def _find_existing_id(conn: sqlite3.Connection, record: TitleRecord) -> int | No
     row_fallback: tuple[object] | None = conn.execute(
         """
         SELECT id FROM titles
-        WHERE media_type = ? AND LOWER(TRIM(title)) = LOWER(TRIM(?))
-          AND (release_year = ? OR release_year IS NULL OR ? IS NULL)
+        WHERE media_type = ?
+          AND LOWER(TRIM(title)) IN (LOWER(TRIM(?)), LOWER(TRIM(?)))
+          AND (release_year = ? OR release_year IS NULL)
         ORDER BY CASE WHEN release_year IS NOT NULL THEN 0 ELSE 1 END, id ASC
         LIMIT 1
         """,
-        (record.media_type, record.title, record.release_year, record.release_year),
+        (record.media_type, record.title, clean_title, record.release_year),
     ).fetchone()
     if row_fallback is not None and isinstance(row_fallback[0], (int, float)):
         return int(row_fallback[0])
