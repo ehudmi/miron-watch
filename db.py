@@ -1,44 +1,27 @@
 from collections.abc import Callable
 import json
-import re
 import sqlite3
-from typing import cast
 from config import DB_PATH
-from models import MediaType, TasteSettings, TitleRecord, TitleStatus
+from library_cleanup import (
+    normalize_media_type,
+    normalize_status,
+    strip_season_suffix,
+)
+from models import (
+    FeedbackAction,
+    RecommendationFeedback,
+    TasteSettings,
+    TitleRecord,
+    TitleStatus,
+    normalize_rating,
+)
 
 
 def get_conn() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30.0)
+    conn.execute("PRAGMA busy_timeout = 30000")
+    conn.execute("PRAGMA journal_mode = WAL")
     return conn
-
-
-def _normalize_media_type(value: object) -> MediaType:
-    return "tv" if str(value or "").strip().lower() == "tv" else "movie"
-
-
-def _normalize_status(value: object) -> TitleStatus:
-    cleaned = str(value or "").strip().lower()
-    if cleaned in ("liked", "watched", "disliked", "recommended"):
-        return cast(TitleStatus, cleaned)
-    return "watched"
-
-
-def strip_season_suffix(title: str, media_type: MediaType) -> str:
-    cleaned = title.strip()
-    if media_type != "tv":
-        return cleaned
-
-    patterns = [
-        r"(?:,?\s*[-–—:]\s*|\s+)(?:season|series|part|volume|vol\.?)\s*(?:#?\d+|one|two|three|four|five|six|seven|eight|nine|ten)\b.*$",
-        r"\s*\((?:season|series|part|volume|vol\.?)\s*[^)]*\)\s*$",
-        r"\s*\[(?:season|series|part|volume|vol\.?)\s*[^\]]*\]\s*$",
-        r"\s+s\d{1,2}(?:e\d{1,2})?\b.*$",
-        r"\s*[-–—:]\s*(?:behind the scenes|making of|bonus(?:\s+\w+)?|specials?(?:\s+\w+)?|extras?|featurette|deleted scenes|bloopers|recap)\b.*$",
-        r"\s*[\(\[](?:behind the scenes|making of|bonus(?:\s+\w+)?|specials?(?:\s+\w+)?|extras?|featurette|deleted scenes|bloopers|recap)[^\)\]]*[\)\]]\s*$",
-    ]
-    for pat in patterns:
-        cleaned = re.sub(pat, "", cleaned, flags=re.IGNORECASE).strip(" -–—:;,")
-    return cleaned or title.strip()
 
 
 def init_db() -> None:
@@ -72,6 +55,25 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_titles_lookup
             ON titles (media_type, LOWER(TRIM(title)), release_year)
             """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS recommendation_feedback (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tmdb_id INTEGER,
+                media_type TEXT NOT NULL,
+                title TEXT NOT NULL,
+                release_year INTEGER,
+                last_action TEXT NOT NULL DEFAULT 'ask_later',
+                reject_count INTEGER NOT NULL DEFAULT 1,
+                permanently_excluded INTEGER NOT NULL DEFAULT 0,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_feedback_lookup
+            ON recommendation_feedback (media_type, LOWER(TRIM(title)), release_year)
+            """)
+
         conn.execute("""
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
@@ -229,6 +231,7 @@ def _upsert_title_in_conn(conn: sqlite3.Connection, record: TitleRecord) -> bool
     if not clean_title:
         return False
 
+    norm_rating = normalize_rating(record.rating)
     existing_id = _find_existing_id(conn, record)
     if existing_id is not None:
         conn.execute(
@@ -259,7 +262,7 @@ def _upsert_title_in_conn(conn: sqlite3.Connection, record: TitleRecord) -> bool
                 record.release_year,
                 clean_title,
                 record.release_year,
-                record.rating,
+                norm_rating,
                 record.tmdb_rating,
                 record.notes,
                 record.notes,
@@ -291,7 +294,7 @@ def _upsert_title_in_conn(conn: sqlite3.Connection, record: TitleRecord) -> bool
             record.media_type,
             clean_title,
             record.release_year,
-            record.rating,
+            norm_rating,
             record.tmdb_rating,
             record.notes,
             record.review_text,
@@ -306,6 +309,30 @@ def _upsert_title_in_conn(conn: sqlite3.Connection, record: TitleRecord) -> bool
 def upsert_title(record: TitleRecord) -> None:
     with get_conn() as conn:
         _upsert_title_in_conn(conn, record)
+
+
+def update_title_user_evaluation(
+    title_id: int,
+    rating: float | None,
+    status: TitleStatus,
+    notes: str,
+    review_text: str,
+) -> None:
+    """Explicitly saves user grading, status, notes, and review text on an existing title."""
+    norm_rating = normalize_rating(rating)
+    with get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE titles SET
+                rating = ?,
+                status = ?,
+                notes = ?,
+                review_text = ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            """,
+            (norm_rating, status, notes.strip(), review_text.strip(), title_id),
+        )
 
 
 def upsert_titles_batch(
@@ -351,6 +378,7 @@ def upsert_titles_batch(
             if not clean_title:
                 continue
 
+            norm_rating = normalize_rating(record.rating)
             raw_norm = record.title.strip().lower()
             clean_norm = clean_title.strip().lower()
 
@@ -403,7 +431,7 @@ def upsert_titles_batch(
                         record.release_year,
                         clean_title,
                         record.release_year,
-                        record.rating,
+                        norm_rating,
                         record.tmdb_rating,
                         record.notes,
                         record.notes,
@@ -434,7 +462,7 @@ def upsert_titles_batch(
                         record.media_type,
                         clean_title,
                         record.release_year,
-                        record.rating,
+                        norm_rating,
                         record.tmdb_rating,
                         record.notes,
                         record.review_text,
@@ -463,13 +491,17 @@ def upsert_titles_batch(
     return written
 
 
-def merge_title_records(target_id: int, source_id: int) -> bool:
+def merge_title_records(
+    target_id: int,
+    source_id: int,
+    conn: sqlite3.Connection | None = None,
+) -> bool:
     """Merges source_id into target_id while preserving user ratings/reviews/notes and TMDB IDs."""
     if target_id == source_id:
         return False
 
-    with get_conn() as conn:
-        t_row = conn.execute(
+    def _run(active_conn: sqlite3.Connection) -> bool:
+        t_row = active_conn.execute(
             """
             SELECT id, imdb_id, tmdb_id, media_type, title, release_year,
                    rating, tmdb_rating, notes, review_text, status, is_wildcard, reason
@@ -477,7 +509,7 @@ def merge_title_records(target_id: int, source_id: int) -> bool:
             """,
             (target_id,),
         ).fetchone()
-        s_row = conn.execute(
+        s_row = active_conn.execute(
             """
             SELECT id, imdb_id, tmdb_id, media_type, title, release_year,
                    rating, tmdb_rating, notes, review_text, status, is_wildcard, reason
@@ -491,7 +523,7 @@ def merge_title_records(target_id: int, source_id: int) -> bool:
 
         imdb_id = t_row[1] or s_row[1]
         tmdb_id = t_row[2] if t_row[2] is not None else s_row[2]
-        media_type = _normalize_media_type(t_row[3])
+        media_type = normalize_media_type(t_row[3])
         title = str(t_row[4] or s_row[4] or "").strip()
         release_year = t_row[5] if t_row[5] is not None else s_row[5]
         rating = t_row[6] if t_row[6] is not None else s_row[6]
@@ -508,8 +540,8 @@ def merge_title_records(target_id: int, source_id: int) -> bool:
         merged_reviews = "\n---\n".join(dict.fromkeys(rev_parts))
 
         statuses = {
-            _normalize_status(t_row[10]),
-            _normalize_status(s_row[10]),
+            normalize_status(t_row[10]),
+            normalize_status(s_row[10]),
         }
         if "liked" in statuses:
             final_status: TitleStatus = "liked"
@@ -523,8 +555,8 @@ def merge_title_records(target_id: int, source_id: int) -> bool:
         wildcard_val = 1 if (bool(t_row[11]) or bool(s_row[11])) else 0
         reason_val = str(t_row[12] or s_row[12] or "").strip()
 
-        conn.execute("DELETE FROM titles WHERE id = ?", (source_id,))
-        conn.execute(
+        active_conn.execute("DELETE FROM titles WHERE id = ?", (source_id,))
+        active_conn.execute(
             """
             UPDATE titles SET
                 imdb_id = ?,
@@ -560,6 +592,12 @@ def merge_title_records(target_id: int, source_id: int) -> bool:
         )
         return True
 
+    if conn is not None:
+        return _run(conn)
+
+    with get_conn() as owned_conn:
+        return _run(owned_conn)
+
 
 def save_canonical_record(record: TitleRecord) -> tuple[TitleRecord, int]:
     """
@@ -571,43 +609,56 @@ def save_canonical_record(record: TitleRecord) -> tuple[TitleRecord, int]:
         strip_season_suffix(record.title, record.media_type).strip()
         or record.title.strip()
     )
+    norm_rating = normalize_rating(record.rating)
     merged_count = 0
 
     with get_conn() as conn:
         target_id: int | None = int(record.id) if record.id is not None else None
+        candidate_ids: list[int] = []
 
-        # Find any other rows that match this canonical entity by tmdb_id or (media_type, title, year)
-        duplicate_ids: list[int] = []
+        if target_id is not None:
+            exists = conn.execute(
+                "SELECT id FROM titles WHERE id = ?", (target_id,)
+            ).fetchone()
+            if exists is None:
+                target_id = None
+
         if record.tmdb_id is not None:
-            rows_tmdb = conn.execute(
+            for r in conn.execute(
                 "SELECT id FROM titles WHERE media_type = ? AND tmdb_id = ? ORDER BY id ASC",
                 (record.media_type, record.tmdb_id),
-            ).fetchall()
-            for r in rows_tmdb:
+            ).fetchall():
                 if isinstance(r[0], (int, float)):
                     rid = int(r[0])
-                    if target_id is None:
-                        target_id = rid
-                    elif rid != target_id and rid not in duplicate_ids:
-                        duplicate_ids.append(rid)
+                    if rid not in candidate_ids:
+                        candidate_ids.append(rid)
 
         if record.release_year is not None:
-            rows_exact = conn.execute(
+            for r in conn.execute(
                 """
                 SELECT id FROM titles
-                WHERE media_type = ? AND LOWER(TRIM(title)) = LOWER(TRIM(?)) AND release_year = ?
+                WHERE media_type = ?
+                  AND LOWER(TRIM(title)) = LOWER(TRIM(?))
+                  AND release_year = ?
                 ORDER BY id ASC
                 """,
                 (record.media_type, clean_title, record.release_year),
-            ).fetchall()
-            for r in rows_exact:
+            ).fetchall():
                 if isinstance(r[0], (int, float)):
                     rid = int(r[0])
-                    if target_id is None:
-                        target_id = rid
-                    elif rid != target_id and rid not in duplicate_ids:
-                        duplicate_ids.append(rid)
+                    if rid not in candidate_ids:
+                        candidate_ids.append(rid)
 
+        if target_id is None and candidate_ids:
+            target_id = candidate_ids[0]
+
+        duplicate_ids = [rid for rid in candidate_ids if rid != target_id]
+
+    for dup_id in duplicate_ids:
+        if target_id and merge_title_records(target_id, dup_id):
+            merged_count += 1
+
+    with get_conn() as conn:
         if target_id is None:
             cur = conn.execute(
                 """
@@ -623,7 +674,7 @@ def save_canonical_record(record: TitleRecord) -> tuple[TitleRecord, int]:
                     record.media_type,
                     clean_title,
                     record.release_year,
-                    record.rating,
+                    norm_rating,
                     record.tmdb_rating,
                     record.notes,
                     record.review_text,
@@ -658,7 +709,7 @@ def save_canonical_record(record: TitleRecord) -> tuple[TitleRecord, int]:
                     record.media_type,
                     clean_title,
                     record.release_year,
-                    record.rating,
+                    norm_rating,
                     record.tmdb_rating,
                     record.notes,
                     record.notes,
@@ -672,16 +723,12 @@ def save_canonical_record(record: TitleRecord) -> tuple[TitleRecord, int]:
                 ),
             )
 
-    for dup_id in duplicate_ids:
-        if target_id and dup_id != target_id and merge_title_records(target_id, dup_id):
-            merged_count += 1
-
     saved = TitleRecord(
         id=target_id,
         title=clean_title,
         media_type=record.media_type,
         release_year=record.release_year,
-        rating=record.rating,
+        rating=norm_rating,
         tmdb_rating=record.tmdb_rating,
         notes=record.notes,
         review_text=record.review_text,
@@ -714,14 +761,14 @@ def list_titles(statuses: list[TitleStatus] | None = None) -> list[TitleRecord]:
         row_id = int(r[0]) if isinstance(r[0], (int, float)) else None
         imdb_id = str(r[1]).strip() if r[1] else None
         tmdb_id = int(r[2]) if isinstance(r[2], (int, float)) else None
-        media_type = _normalize_media_type(r[3])
+        media_type = normalize_media_type(r[3])
         title = str(r[4] or "")
         release_year = int(r[5]) if isinstance(r[5], (int, float)) else None
         rating = float(r[6]) if isinstance(r[6], (int, float)) else None
         tmdb_rating = float(r[7]) if isinstance(r[7], (int, float)) else None
         notes = str(r[8] or "")
         review_text = str(r[9] or "")
-        status = _normalize_status(r[10])
+        status = normalize_status(r[10])
         is_wildcard = bool(r[11])
         reason = str(r[12] or "")
 
@@ -745,6 +792,178 @@ def list_titles(statuses: list[TitleStatus] | None = None) -> list[TitleRecord]:
     return records
 
 
+def record_recommendation_feedback(
+    title: str,
+    media_type: str,
+    release_year: int | None,
+    tmdb_id: int | None,
+    action: FeedbackAction,
+    max_rejections: int = 3,
+) -> RecommendationFeedback:
+    clean_title = title.strip()
+    mtype = normalize_media_type(media_type)
+
+    with get_conn() as conn:
+        if action == "accepted":
+            existing = conn.execute(
+                """
+                SELECT id, reject_count FROM recommendation_feedback
+                WHERE media_type = ? AND LOWER(TRIM(title)) = LOWER(TRIM(?))
+                LIMIT 1
+                """,
+                (mtype, clean_title),
+            ).fetchone()
+            if existing is not None and isinstance(existing[0], (int, float)):
+                row_id = int(existing[0])
+                prev_cnt = (
+                    int(existing[1]) if isinstance(existing[1], (int, float)) else 0
+                )
+                conn.execute(
+                    """
+                    UPDATE recommendation_feedback
+                    SET last_action = 'accepted',
+                        permanently_excluded = 0,
+                        tmdb_id = COALESCE(?, tmdb_id),
+                        release_year = COALESCE(?, release_year),
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ?
+                    """,
+                    (tmdb_id, release_year, row_id),
+                )
+                return RecommendationFeedback(
+                    id=row_id,
+                    title=clean_title,
+                    media_type=mtype,
+                    release_year=release_year,
+                    tmdb_id=tmdb_id,
+                    action="accepted",
+                    reject_count=prev_cnt,
+                    permanently_excluded=False,
+                )
+            cur = conn.execute(
+                """
+                INSERT INTO recommendation_feedback (
+                    tmdb_id, media_type, title, release_year,
+                    last_action, reject_count, permanently_excluded
+                )
+                VALUES (?, ?, ?, ?, 'accepted', 0, 0)
+                """,
+                (tmdb_id, mtype, clean_title, release_year),
+            )
+            return RecommendationFeedback(
+                id=int(cur.lastrowid or 0),
+                title=clean_title,
+                media_type=mtype,
+                release_year=release_year,
+                tmdb_id=tmdb_id,
+                action="accepted",
+                reject_count=0,
+                permanently_excluded=False,
+            )
+
+        row = conn.execute(
+            """
+            SELECT id, reject_count, permanently_excluded
+            FROM recommendation_feedback
+            WHERE media_type = ? AND LOWER(TRIM(title)) = LOWER(TRIM(?))
+            ORDER BY id ASC LIMIT 1
+            """,
+            (mtype, clean_title),
+        ).fetchone()
+
+        if row is not None and isinstance(row[0], (int, float)):
+            row_id = int(row[0])
+            prev_count = int(row[1]) if isinstance(row[1], (int, float)) else 0
+            next_count = prev_count + 1
+            is_perm = 1 if next_count >= max_rejections else 0
+            conn.execute(
+                """
+                UPDATE recommendation_feedback
+                SET last_action = ?,
+                    reject_count = ?,
+                    permanently_excluded = ?,
+                    tmdb_id = COALESCE(?, tmdb_id),
+                    release_year = COALESCE(?, release_year),
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (action, next_count, is_perm, tmdb_id, release_year, row_id),
+            )
+            return RecommendationFeedback(
+                id=row_id,
+                title=clean_title,
+                media_type=mtype,
+                release_year=release_year,
+                tmdb_id=tmdb_id,
+                action=action,
+                reject_count=next_count,
+                permanently_excluded=bool(is_perm),
+            )
+
+        is_perm_init = 1 if 1 >= max_rejections else 0
+        cur = conn.execute(
+            """
+            INSERT INTO recommendation_feedback (
+                tmdb_id, media_type, title, release_year,
+                last_action, reject_count, permanently_excluded
+            )
+            VALUES (?, ?, ?, ?, ?, 1, ?)
+            """,
+            (tmdb_id, mtype, clean_title, release_year, action, is_perm_init),
+        )
+        return RecommendationFeedback(
+            id=int(cur.lastrowid or 0),
+            title=clean_title,
+            media_type=mtype,
+            release_year=release_year,
+            tmdb_id=tmdb_id,
+            action=action,
+            reject_count=1,
+            permanently_excluded=bool(is_perm_init),
+        )
+
+
+def list_recommendation_feedback() -> list[RecommendationFeedback]:
+    with get_conn() as conn:
+        rows = conn.execute("""
+            SELECT id, tmdb_id, media_type, title, release_year,
+                   last_action, reject_count, permanently_excluded, COALESCE(updated_at, '')
+            FROM recommendation_feedback
+            ORDER BY updated_at DESC, id DESC
+            """).fetchall()
+
+    results: list[RecommendationFeedback] = []
+    for r in rows:
+        row_id = int(r[0]) if isinstance(r[0], (int, float)) else None
+        tmdb_id = int(r[1]) if isinstance(r[1], (int, float)) else None
+        mtype = normalize_media_type(r[2])
+        title = str(r[3] or "")
+        year = int(r[4]) if isinstance(r[4], (int, float)) else None
+        raw_act = str(r[5] or "ask_later").strip().lower()
+        action: FeedbackAction = (
+            "not_for_me"
+            if raw_act == "not_for_me"
+            else ("accepted" if raw_act == "accepted" else "ask_later")
+        )
+        rej_cnt = int(r[6]) if isinstance(r[6], (int, float)) else 0
+        perm_excl = bool(r[7])
+        upd = str(r[8] or "")
+        results.append(
+            RecommendationFeedback(
+                id=row_id,
+                title=title,
+                media_type=mtype,
+                release_year=year,
+                tmdb_id=tmdb_id,
+                action=action,
+                reject_count=rej_cnt,
+                permanently_excluded=perm_excl,
+                updated_at=upd,
+            )
+        )
+    return results
+
+
 def delete_title_by_id(title_id: int) -> None:
     with get_conn() as conn:
         conn.execute("DELETE FROM titles WHERE id = ?", (title_id,))
@@ -754,99 +973,3 @@ def clear_all_titles() -> int:
     with get_conn() as conn:
         cursor = conn.execute("DELETE FROM titles")
         return cursor.rowcount
-
-
-def consolidate_tv_series() -> int:
-    merged_count = 0
-    with get_conn() as conn:
-        rows: list[tuple[object, ...]] = conn.execute("""
-            SELECT id, imdb_id, tmdb_id, title, release_year, rating,
-                   notes, review_text, status
-            FROM titles
-            WHERE media_type = 'tv'
-            ORDER BY id ASC
-            """).fetchall()
-
-        groups: dict[str, list[tuple[object, ...]]] = {}
-        for r in rows:
-            raw_title = str(r[3] or "")
-            base_title = strip_season_suffix(raw_title, "tv")
-            groups.setdefault(base_title.lower(), []).append(r)
-
-        for _, group_rows in groups.items():
-            first_title = str(group_rows[0][3] or "").strip()
-            clean_series_title = strip_season_suffix(first_title, "tv")
-            if len(group_rows) == 1 and first_title == clean_series_title:
-                continue
-
-            primary_id_raw = group_rows[0][0]
-            if not isinstance(primary_id_raw, (int, float)):
-                continue
-            primary_id = int(primary_id_raw)
-
-            years = [int(r[4]) for r in group_rows if isinstance(r[4], (int, float))]
-            best_year = min(years) if years else None
-
-            ratings = [
-                float(r[5]) for r in group_rows if isinstance(r[5], (int, float))
-            ]
-            best_rating = max(ratings) if ratings else None
-
-            imdb_ids = [str(r[1]).strip() for r in group_rows if r[1]]
-            tmdb_ids = [int(r[2]) for r in group_rows if isinstance(r[2], (int, float))]
-
-            notes_list = [
-                str(r[6]).strip() for r in group_rows if str(r[6] or "").strip()
-            ]
-            reviews_list = [
-                str(r[7]).strip() for r in group_rows if str(r[7] or "").strip()
-            ]
-
-            statuses = {str(r[8] or "watched").lower() for r in group_rows}
-            if "liked" in statuses:
-                final_status = "liked"
-            elif "disliked" in statuses:
-                final_status = "disliked"
-            elif "watched" in statuses:
-                final_status = "watched"
-            else:
-                final_status = "recommended"
-
-            joined_notes = " | ".join(dict.fromkeys(notes_list))
-            joined_reviews = "\n---\n".join(dict.fromkeys(reviews_list))
-
-            conn.execute(
-                """
-                UPDATE titles SET
-                    title = ?,
-                    release_year = COALESCE(?, release_year),
-                    rating = COALESCE(?, rating),
-                    imdb_id = COALESCE(?, imdb_id),
-                    tmdb_id = COALESCE(?, tmdb_id),
-                    notes = CASE WHEN ? != '' THEN ? ELSE notes END,
-                    review_text = CASE WHEN ? != '' THEN ? ELSE review_text END,
-                    status = ?,
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE id = ?
-                """,
-                (
-                    clean_series_title,
-                    best_year,
-                    best_rating,
-                    imdb_ids[0] if imdb_ids else None,
-                    tmdb_ids[0] if tmdb_ids else None,
-                    joined_notes,
-                    joined_notes,
-                    joined_reviews,
-                    joined_reviews,
-                    final_status,
-                    primary_id,
-                ),
-            )
-
-            for dup in group_rows[1:]:
-                if isinstance(dup[0], (int, float)):
-                    conn.execute("DELETE FROM titles WHERE id = ?", (int(dup[0]),))
-                    merged_count += 1
-
-    return merged_count

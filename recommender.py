@@ -2,7 +2,7 @@ import os
 from google import genai
 from google.genai import errors, types
 from pydantic import BaseModel, Field
-from models import MediaType, TasteSettings, TitleRecord
+from models import MediaType, RecommendationFeedback, TasteSettings, TitleRecord
 
 PRIMARY_MODEL = (
     os.environ.get("GEMINI_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
@@ -58,6 +58,7 @@ def generate_recommendations(
     mood_prompt: str = "",
     count: int = 6,
     model_name: str = PRIMARY_MODEL,
+    feedback_entries: list[RecommendationFeedback] | None = None,
 ) -> TasteRecommendationResponse:
     client = genai.Client()  # Reads GEMINI_API_KEY from environment
 
@@ -73,11 +74,22 @@ def generate_recommendations(
             f' | review: "{item.review_text[:220]}"' if item.review_text else ""
         )
         note_snippet = f' | note: "{item.notes}"' if item.notes else ""
+        rating_str = f"{item.rating:.1f}/10" if item.rating is not None else "unrated"
         known_lines.append(
             f"- {item.title} [{item.media_type}, {item.release_year or 'n/a'}]: "
-            f"status={item.status}, rating={item.rating}{note_snippet}{review_snippet}"
+            f"status={item.status}, rating={rating_str}{note_snippet}{review_snippet}"
         )
 
+    permanent_blocks: list[str] = []
+    deferred_titles: list[str] = []
+    for fb in feedback_entries or []:
+        label = f"{fb.title} ({fb.media_type})"
+        if fb.permanently_excluded or fb.reject_count >= 3:
+            permanent_blocks.append(label)
+        elif fb.action == "ask_later":
+            deferred_titles.append(label)
+
+    all_blocked = list(dict.fromkeys(excluded_titles + permanent_blocks))
     countries_str = (
         ", ".join(settings.excluded_countries)
         if settings.excluded_countries
@@ -91,6 +103,7 @@ def generate_recommendations(
 
     prompt = f"""
 Analyze the user's viewing history, ratings, notes, and written reviews, then recommend {count} distinct movies or TV series.
+Note that `rating` (1.0-10.0 scale in 0.5 increments, or unrated) is separate from `status` (liked, watched, disliked, recommended).
 Split the batch into:
 - {core_count} core matches (is_wildcard=false): closely aligned with established taste and high ratings.
 - {wildcard_count} wildcard/surprise picks (is_wildcard=true): experiment with unfamiliar eras, styles, or adjacent genres while respecting all hard exclusions.
@@ -100,8 +113,11 @@ Hard exclusions (NEVER violate):
 - Excluded original language codes: {langs_str}
 - Additional rules: {settings.excluded_notes or "None"}
 
-Do NOT recommend anything already seen or listed below:
-{", ".join(excluded_titles) if excluded_titles else "None"}
+Do NOT recommend anything already in history or permanently rejected (3+ rejections):
+{", ".join(all_blocked) if all_blocked else "None"}
+
+Avoid repeating these deferred ("ask me another time") titles in this batch unless no better match exists:
+{", ".join(deferred_titles) if deferred_titles else "None"}
 
 User history & reviews:
 {chr(10).join(known_lines) if known_lines else "- No prior entries yet."}

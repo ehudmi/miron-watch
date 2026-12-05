@@ -4,7 +4,13 @@ import io
 import json
 import re
 from db import upsert_titles_batch
-from models import MediaType, TitleRecord, TitleStatus
+from models import (
+    MediaType,
+    TitleRecord,
+    TitleStatus,
+    normalize_rating,
+    rating_to_status,
+)
 
 RecordProgressFn = Callable[[int, int, str], None] | None
 
@@ -16,7 +22,7 @@ def _parse_optional_float(raw: object) -> float | None:
     if not text:
         return None
     try:
-        return float(text)
+        return normalize_rating(float(text))
     except ValueError:
         return None
 
@@ -28,16 +34,6 @@ def _parse_optional_int(raw: object) -> int | None:
     if not match:
         return None
     return int(match.group(0))
-
-
-def _infer_status_from_rating(rating: float | None) -> TitleStatus:
-    if rating is None:
-        return "watched"
-    if rating >= 7.5:
-        return "liked"
-    if rating <= 4.0:
-        return "disliked"
-    return "watched"
 
 
 def _parse_duration_seconds(raw: object) -> int:
@@ -123,7 +119,7 @@ def import_imdb_ratings_csv(
                 media_type=media_type,
                 release_year=year,
                 rating=rating,
-                status=_infer_status_from_rating(rating),
+                status=rating_to_status(rating, default_unrated="watched"),
                 imdb_id=imdb_id,
             )
         )
@@ -172,6 +168,7 @@ def import_netflix_viewing_csv(
             TitleRecord(
                 title=clean_title,
                 media_type=media_type,
+                rating=None,
                 status="watched",
                 notes="Imported from Netflix viewing history",
             )
@@ -220,25 +217,28 @@ def import_netflix_ratings_csv(
         rating: float | None = None
 
         if rating_type == "star" and star_raw:
-            star_val = _parse_optional_float(star_raw)
+            try:
+                star_val = float(star_raw)
+            except ValueError:
+                star_val = None
             if star_val is not None:
-                rating = round(max(1.0, min(10.0, star_val * 2.0)), 1)
-                status = _infer_status_from_rating(rating)
+                rating = normalize_rating(star_val * 2.0)
+                status = rating_to_status(rating, default_unrated="watched")
         elif thumb_raw in ("3", "thumbs_up_double", "love"):
-            status = "liked"
             rating = 9.5
-        elif thumb_raw in ("2", "thumbs_up", "like", "liked"):
             status = "liked"
+        elif thumb_raw in ("2", "thumbs_up", "like", "liked"):
             rating = 8.5
+            status = "liked"
         elif thumb_raw in ("1", "thumbs_down", "dislike", "disliked"):
-            status = "disliked"
             rating = 3.0
+            status = "disliked"
         elif thumb_raw in ("0", "none", ""):
-            status = "watched"
             rating = None
+            status = "watched"
         else:
             rating = _parse_optional_float(thumb_raw)
-            status = _infer_status_from_rating(rating)
+            status = rating_to_status(rating, default_unrated="watched")
 
         records.append(
             TitleRecord(
@@ -284,7 +284,7 @@ def import_reviews_json(
                 rating=rating,
                 notes=notes,
                 review_text=review_text,
-                status=_infer_status_from_rating(rating),
+                status=rating_to_status(rating, default_unrated="watched"),
             )
         )
 

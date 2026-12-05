@@ -35,6 +35,25 @@ class BackfillReport:
     errors: list[str] = field(default_factory=list)
 
 
+@dataclass
+class InspectedTitleDetails:
+    title: str
+    media_type: MediaType
+    year: int | None
+    tmdb_id: int | None
+    imdb_id: str | None
+    tmdb_rating: float | None
+    tagline: str
+    overview: str
+    genres: list[str]
+    origin_countries: list[str]
+    original_language: str
+    poster_url: str | None
+    streaming: list[str]
+    tmdb_url: str | None
+    imdb_url: str | None
+
+
 def _tmdb_headers() -> dict[str, str]:
     token = os.environ.get("TMDB_BEARER_TOKEN", "").strip()
     if not token:
@@ -296,15 +315,11 @@ def _lookup_canonical_match(
                     collected.append(cand)
 
             if collected:
-                top = collected[0]
-                norm_q = q.lower()
-                norm_cand = top.title.lower()
-                if (
-                    norm_cand == norm_q
-                    or norm_cand.startswith(norm_q)
-                    or norm_q.startswith(norm_cand)
-                ):
-                    return top, collected[:6]
+                best = next(
+                    (c for c in collected if c.media_type == preferred),
+                    collected[0],
+                )
+                return best, collected[:6]
 
     return None, collected[:6]
 
@@ -425,6 +440,156 @@ def search_and_enrich(
         streaming=streaming,
         poster_url=poster_url,
         tmdb_id=tmdb_id,
+    )
+
+
+def enrich_recommendations_parallel(
+    raw_items: list[tuple[str, MediaType, int | None, bool, str]],
+    settings: TasteSettings,
+    max_workers: int = 4,
+) -> list[EnrichedRecommendation]:
+    """Enriches recommendation items concurrently while preserving original order."""
+    if not raw_items:
+        return []
+
+    ordered_results: list[EnrichedRecommendation | None] = [None] * len(raw_items)
+
+    def _task(
+        idx: int, item: tuple[str, MediaType, int | None, bool, str]
+    ) -> tuple[int, EnrichedRecommendation | None]:
+        title, mtype, yr, is_wc, reason = item
+        enriched = search_and_enrich(
+            title=title,
+            media_type=mtype,
+            match_reason=reason,
+            is_wildcard=is_wc,
+            settings=settings,
+            year=yr,
+        )
+        return idx, enriched
+
+    with ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
+        futures = [pool.submit(_task, idx, item) for idx, item in enumerate(raw_items)]
+        for fut in as_completed(futures):
+            idx, res = fut.result()
+            ordered_results[idx] = res
+
+    return [r for r in ordered_results if r is not None]
+
+
+def fetch_title_inspection_details(
+    record: TitleRecord,
+    region: str = "IL",
+) -> InspectedTitleDetails:
+    """
+    Fetches live TMDB/IMDb details on demand to remind the user of a title's
+    plot, cast/genres, and external links without storing extra bloat in SQLite.
+    """
+    headers = _tmdb_headers()
+    tmdb_id = record.tmdb_id
+    media_type: MediaType = record.media_type
+    resolved_title = record.title
+    resolved_year = record.release_year
+    tmdb_rating = record.tmdb_rating
+    tagline = ""
+    overview = ""
+    genres: list[str] = []
+    origin_countries: list[str] = []
+    original_language = ""
+    poster_url: str | None = None
+    streaming: list[str] = []
+    imdb_id = record.imdb_id
+
+    with requests.Session() as client:
+        if tmdb_id is None:
+            best_cand, _ = _lookup_canonical_match(client, headers, record)
+            if best_cand is not None:
+                tmdb_id = best_cand.tmdb_id
+                media_type = best_cand.media_type
+                resolved_title = best_cand.title
+                resolved_year = best_cand.year or resolved_year
+                tmdb_rating = best_cand.rating or tmdb_rating
+                overview = best_cand.overview
+                poster_url = best_cand.poster_url
+
+        if tmdb_id is not None:
+            endpoint = "tv" if media_type == "tv" else "movie"
+            detail_resp = client.get(
+                f"{TMDB_BASE_URL}/{endpoint}/{tmdb_id}",
+                headers=headers,
+                timeout=8,
+            )
+            if detail_resp.status_code == 200:
+                d_obj: object = detail_resp.json()
+                if isinstance(d_obj, dict):
+                    details = cast(dict[str, object], d_obj)
+                    resolved_title = str(
+                        details.get("name" if media_type == "tv" else "title")
+                        or resolved_title
+                    ).strip()
+                    resolved_year = _extract_year(details, media_type) or resolved_year
+                    tagline = str(details.get("tagline") or "").strip()
+                    overview = str(details.get("overview") or overview).strip()
+                    original_language = str(
+                        details.get("original_language") or ""
+                    ).strip()
+                    raw_vote = details.get("vote_average")
+                    if isinstance(raw_vote, (int, float)) and float(raw_vote) > 0:
+                        tmdb_rating = round(float(raw_vote), 1)
+
+                    raw_genres = details.get("genres")
+                    if isinstance(raw_genres, list):
+                        genres = [
+                            str(g["name"]).strip()
+                            for g in raw_genres
+                            if isinstance(g, dict) and g.get("name")
+                        ]
+
+                    raw_countries = details.get("origin_country")
+                    if isinstance(raw_countries, list):
+                        origin_countries = [
+                            str(c).strip().upper()
+                            for c in raw_countries
+                            if str(c).strip()
+                        ]
+
+                    poster_path = str(details.get("poster_path") or "").strip()
+                    if poster_path:
+                        poster_url = f"{TMDB_IMG_BASE}{poster_path}"
+
+            if not imdb_id:
+                imdb_id = fetch_imdb_id_from_tmdb(tmdb_id, media_type, client, headers)
+            streaming = _fetch_watch_providers(
+                client, headers, tmdb_id, media_type, region
+            )
+
+    tmdb_url = (
+        f"https://www.themoviedb.org/{'tv' if media_type == 'tv' else 'movie'}/{tmdb_id}"
+        if tmdb_id is not None
+        else None
+    )
+    imdb_url = (
+        f"https://www.imdb.com/title/{imdb_id}/"
+        if imdb_id and imdb_id.startswith("tt")
+        else None
+    )
+
+    return InspectedTitleDetails(
+        title=resolved_title,
+        media_type=media_type,
+        year=resolved_year,
+        tmdb_id=tmdb_id,
+        imdb_id=imdb_id,
+        tmdb_rating=tmdb_rating,
+        tagline=tagline,
+        overview=overview,
+        genres=genres,
+        origin_countries=origin_countries,
+        original_language=original_language,
+        poster_url=poster_url,
+        streaming=streaming,
+        tmdb_url=tmdb_url,
+        imdb_url=imdb_url,
     )
 
 
