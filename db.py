@@ -1,6 +1,7 @@
 from collections.abc import Callable
 import json
 import sqlite3
+import hashlib
 from config import DB_PATH
 from library_cleanup import (
     normalize_media_type,
@@ -182,6 +183,66 @@ def save_settings(settings: TasteSettings) -> None:
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value
                 """,
                 (key, raw_json),
+            )
+
+
+def compute_taste_fingerprint(
+    history: list[TitleRecord],
+    settings: TasteSettings,
+) -> str:
+    signal_parts: list[str] = [
+        f"countries={','.join(settings.excluded_countries)}",
+        f"langs={','.join(settings.excluded_languages)}",
+        f"notes={settings.excluded_notes.strip()}",
+    ]
+    for item in history:
+        if (
+            item.rating is not None
+            or item.status in ("liked", "disliked")
+            or bool(item.review_text.strip())
+        ):
+            signal_parts.append(
+                f"{item.id}:{item.media_type}:{item.title.strip().lower()}:"
+                f"{item.status}:{item.rating}:{hashlib.sha256(item.review_text.encode('utf-8')).hexdigest()[:10]}"
+            )
+    payload = "\n".join(signal_parts).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def load_cached_taste_summary() -> tuple[str, str]:
+    """Returns (summary_text, fingerprint) from settings."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT key, value FROM settings WHERE key IN ('cached_taste_summary', 'taste_summary_fingerprint')"
+        ).fetchall()
+
+    summary = ""
+    fingerprint = ""
+    for key_raw, val_raw in rows:
+        try:
+            parsed = json.loads(str(val_raw))
+        except json.JSONDecodeError:
+            continue
+        if str(key_raw) == "cached_taste_summary" and isinstance(parsed, str):
+            summary = parsed
+        elif str(key_raw) == "taste_summary_fingerprint" and isinstance(parsed, str):
+            fingerprint = parsed
+    return summary, fingerprint
+
+
+def save_cached_taste_summary(summary: str, fingerprint: str) -> None:
+    """Persists the synthesized taste profile and its library fingerprint in settings."""
+    with get_conn() as conn:
+        for key, val in (
+            ("cached_taste_summary", json.dumps(summary.strip())),
+            ("taste_summary_fingerprint", json.dumps(fingerprint.strip())),
+        ):
+            conn.execute(
+                """
+                INSERT INTO settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (key, val),
             )
 
 

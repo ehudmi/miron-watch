@@ -2,6 +2,7 @@ from datetime import datetime
 from pathlib import Path
 from dotenv import load_dotenv
 import streamlit as st
+import hmac
 
 load_dotenv()
 
@@ -12,6 +13,9 @@ from db import (
     list_recommendation_feedback,
     list_titles,
     load_settings,
+    compute_taste_fingerprint,
+    load_cached_taste_summary,
+    save_cached_taste_summary,
     record_recommendation_feedback,
     save_canonical_record,
     save_settings,
@@ -24,7 +28,7 @@ from importers import (
     import_netflix_viewing_csv,
     import_reviews_json,
 )
-from library_cleanup import run_full_cleanup
+from library_cleanup import run_full_cleanup, normalize_media_type
 from models import (
     RATING_MAX,
     RATING_MIN,
@@ -36,6 +40,7 @@ from models import (
     TitleRecord,
     TitleStatus,
     TmdbCandidate,
+    FeedbackAction,
     normalize_rating,
 )
 from recommender import generate_recommendations
@@ -49,9 +54,116 @@ from tmdb import (
     search_candidates,
 )
 from ui_helpers import handle_empty_library, parse_csv_tokens, run_batch_import
+from mailer import sign_email_action
 
 st.set_page_config(page_title="MironWatch — Personal Taste Engine", layout="wide")
 init_db()
+
+
+def _process_email_query_action() -> None:
+    qp = st.query_params
+    action = str(qp.get("mw_action") or "").strip().lower()
+    if not action:
+        return
+
+    raw_mtype = str(qp.get("media_type") or "movie").strip().lower()
+    media_type: MediaType = normalize_media_type(raw_mtype)
+    title = str(qp.get("title") or "").strip()
+    sig = str(qp.get("sig") or "").strip()
+    tmdb_raw = str(qp.get("tmdb_id") or "").strip()
+    tmdb_id = int(tmdb_raw) if tmdb_raw.isdigit() else 0
+    year_raw = str(qp.get("year") or "").strip()
+    release_year = int(year_raw) if year_raw.isdigit() else None
+    rt_raw = str(qp.get("tmdb_rating") or "").strip()
+    try:
+        tmdb_rating: float | None = float(rt_raw) if rt_raw else None
+    except ValueError:
+        tmdb_rating = None
+    is_wildcard = str(qp.get("wildcard") or "0").strip() == "1"
+
+    expected_sig = sign_email_action(action, media_type, tmdb_id, title)
+    st.query_params.clear()
+
+    if not title or not sig or not hmac.compare_digest(sig, expected_sig):
+        st.session_state["email_action_banner"] = (
+            "warning",
+            "Ignored invalid or unsigned email action link.",
+        )
+        return
+
+    if action == "open":
+        upsert_title(
+            TitleRecord(
+                title=title,
+                media_type=media_type,
+                release_year=release_year,
+                tmdb_rating=tmdb_rating,
+                status="recommended",
+                is_wildcard=is_wildcard,
+                tmdb_id=tmdb_id or None,
+            )
+        )
+        st.session_state["email_action_banner"] = (
+            "info",
+            f"Opened '{title}' from digest email—you can inspect or grade it in 'My Library & Inspector'.",
+        )
+        return
+
+    if action in ("ask_later", "not_for_me"):
+        fb_act: FeedbackAction = "not_for_me" if action == "not_for_me" else "ask_later"
+        fb = record_recommendation_feedback(
+            title=title,
+            media_type=media_type,
+            release_year=release_year,
+            tmdb_id=tmdb_id or None,
+            action=fb_act,
+        )
+        detail = (
+            "permanently suppressed (3/3 rejections)."
+            if fb.permanently_excluded
+            else f"recorded ({fb.reject_count}/3 before permanent exclusion)."
+        )
+        st.session_state["email_action_banner"] = (
+            "success",
+            f"Email update: '{title}' marked '{fb_act}' — {detail}",
+        )
+        return
+
+    score_map: dict[str, tuple[float | None, TitleStatus]] = {
+        "watched": (None, "watched"),
+        "love": (9.5, "watched"),
+        "like": (8.5, "watched"),
+        "dislike": (3.0, "disliked"),
+    }
+    if action in score_map:
+        score_val, next_status = score_map[action]
+        upsert_title(
+            TitleRecord(
+                title=title,
+                media_type=media_type,
+                release_year=release_year,
+                rating=score_val,
+                tmdb_rating=tmdb_rating,
+                status=next_status,
+                is_wildcard=is_wildcard,
+                tmdb_id=tmdb_id or None,
+            )
+        )
+        record_recommendation_feedback(
+            title=title,
+            media_type=media_type,
+            release_year=release_year,
+            tmdb_id=tmdb_id or None,
+            action="accepted",
+        )
+        label_rt = f" ({score_val}/10)" if score_val is not None else " (unrated)"
+        st.session_state["email_action_banner"] = (
+            "success",
+            f"Email update saved: '{title}' → status={next_status}{label_rt}.",
+        )
+
+
+_process_email_query_action()
 
 if "recs" not in st.session_state:
     st.session_state.recs = []  # list[EnrichedRecommendation]
@@ -74,6 +186,26 @@ def _is_permanently_suppressed(
 
 
 st.title("MironWatch — Personal Movie & TV Engine")
+
+banner = st.session_state.pop("email_action_banner", None)
+if banner is not None:
+    level, text = banner
+    if level == "success":
+        st.success(text)
+        st.caption("Action recorded — closing this tab automatically...")
+        st.iframe(
+            """
+            <script>
+              setTimeout(function() { window.close(); }, 1200);
+            </script>
+            """,
+            height=1,
+        )
+    elif level == "warning":
+        st.warning(text)
+    else:
+        st.info(text)
+
 current_settings: TasteSettings = load_settings()
 
 with st.sidebar:
@@ -111,6 +243,21 @@ with st.sidebar:
         value=current_settings.excluded_notes,
         height=70,
     )
+
+    with st.expander("Edit Saved Taste Profile"):
+        saved_summary, _ = load_cached_taste_summary()
+        with st.form("edit_taste_summary_form"):
+            edited_summary: str = st.text_area(
+                "Baseline Taste Summary",
+                value=saved_summary or st.session_state.taste_summary,
+                height=130,
+            )
+            if st.form_submit_button("Save Taste Profile"):
+                active_fp = compute_taste_fingerprint(list_titles(), current_settings)
+                save_cached_taste_summary(edited_summary.strip(), active_fp)
+                st.session_state.taste_summary = edited_summary.strip()
+                st.success("Saved custom taste profile.")
+                st.rerun()
 
     if st.button("Save Taste Rules"):
         updated_settings = TasteSettings(
@@ -183,14 +330,28 @@ with tab_rec:
         "Session focus or mood (optional)",
         placeholder="e.g., tense espionage drama, limited series",
     )
+    c_opt1, c_opt2 = st.columns([1, 2])
     batch_size: int = int(
-        st.number_input("Number of suggestions", min_value=3, max_value=12, value=6)
+        c_opt1.number_input("Number of suggestions", min_value=3, max_value=12, value=6)
+    )
+    force_refresh_taste: bool = c_opt2.checkbox(
+        "Force regenerate taste profile",
+        value=False,
+        help="By default, the cached taste summary is reused until ratings, reviews, or guardrails change.",
     )
 
     if st.button("Generate Recommendations", type="primary"):
         history: list[TitleRecord] = list_titles()
         feedback_list: list[RecommendationFeedback] = list_recommendation_feedback()
         active_settings: TasteSettings = load_settings()
+
+        current_fp = compute_taste_fingerprint(history, active_settings)
+        saved_summary, saved_fp = load_cached_taste_summary()
+        use_cached = (
+            bool(saved_summary.strip())
+            and current_fp == saved_fp
+            and not force_refresh_taste
+        )
 
         suppressed_keys: set[tuple[MediaType, str]] = {
             (fb.media_type, fb.title.strip().lower())
@@ -205,7 +366,11 @@ with tab_rec:
                 mood_prompt=mood,
                 count=batch_size,
                 feedback_entries=feedback_list,
+                cached_taste_summary=saved_summary if use_cached else "",
+                refresh_taste_summary=not use_cached,
             )
+            save_cached_taste_summary(plan.taste_summary, current_fp)
+
             raw_candidates: list[tuple[str, MediaType, int | None, bool, str]] = [
                 (
                     rec.title,
@@ -269,18 +434,21 @@ with tab_rec:
                 key=f"rec_watched_toggle_{card_key}",
             )
 
-            q_col1, q_col2, q_col3 = st.columns(3)
-            pending_sentiment_key = f"rec_pending_rating_{card_key}"
-            if q_col1.button("Love (9.5)", key=f"btn_love_{card_key}"):
-                st.session_state[pending_sentiment_key] = 9.5
-            if q_col2.button("Like (8.5)", key=f"btn_like_{card_key}"):
-                st.session_state[pending_sentiment_key] = 8.5
-            if q_col3.button("Dislike (3.0)", key=f"btn_dislike_{card_key}"):
-                st.session_state[pending_sentiment_key] = 3.0
+            slider_key = f"rec_rating_slider_{card_key}"
+            if slider_key not in st.session_state:
+                st.session_state[slider_key] = 8.0
 
-            default_score: float = float(
-                st.session_state.get(pending_sentiment_key, 8.0)
-            )
+            q_col1, q_col2, q_col3 = st.columns(3)
+            if q_col1.button("Love (9.5)", key=f"btn_love_{card_key}"):
+                st.session_state[slider_key] = 9.5
+                st.rerun()
+            if q_col2.button("Like (8.5)", key=f"btn_like_{card_key}"):
+                st.session_state[slider_key] = 8.5
+                st.rerun()
+            if q_col3.button("Dislike (3.0)", key=f"btn_dislike_{card_key}"):
+                st.session_state[slider_key] = 3.0
+                st.rerun()
+
             chosen_rating: float = float(
                 st.select_slider(
                     "Grade (1.0–10.0, step 0.5)",
@@ -288,8 +456,7 @@ with tab_rec:
                         round(RATING_MIN + i * RATING_STEP, 1)
                         for i in range(int((RATING_MAX - RATING_MIN) / RATING_STEP) + 1)
                     ],
-                    value=default_score,
-                    key=f"rec_rating_slider_{card_key}",
+                    key=slider_key,
                 )
             )
 
@@ -321,7 +488,6 @@ with tab_rec:
                     tmdb_id=item.tmdb_id,
                     action="accepted",
                 )
-                st.session_state.pop(pending_sentiment_key, None)
                 st.toast(
                     f"Confirmed {item.title}: {confirmed_score}/10 ({derived_status})"
                 )

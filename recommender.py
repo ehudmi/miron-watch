@@ -59,6 +59,8 @@ def generate_recommendations(
     count: int = 6,
     model_name: str = PRIMARY_MODEL,
     feedback_entries: list[RecommendationFeedback] | None = None,
+    cached_taste_summary: str = "",
+    refresh_taste_summary: bool = False,
 ) -> TasteRecommendationResponse:
     client = genai.Client()  # Reads GEMINI_API_KEY from environment
 
@@ -101,9 +103,23 @@ def generate_recommendations(
         else "None"
     )
 
+    if cached_taste_summary.strip() and not refresh_taste_summary:
+        taste_instruction = (
+            "Baseline taste profile (preserve core taste identity unless recent history or session mood warrants nuance):\n"
+            f'"{cached_taste_summary.strip()}"'
+        )
+    else:
+        taste_instruction = (
+            "Synthesize a fresh 2-3 sentence taste_summary from the user's viewing history, ratings, "
+            "notes, and written reviews."
+        )
+
     prompt = f"""
 Analyze the user's viewing history, ratings, notes, and written reviews, then recommend {count} distinct movies or TV series.
 Note that `rating` (1.0-10.0 scale in 0.5 increments, or unrated) is separate from `status` (liked, watched, disliked, recommended).
+
+{taste_instruction}
+
 Split the batch into:
 - {core_count} core matches (is_wildcard=false): closely aligned with established taste and high ratings.
 - {wildcard_count} wildcard/surprise picks (is_wildcard=true): experiment with unfamiliar eras, styles, or adjacent genres while respecting all hard exclusions.
